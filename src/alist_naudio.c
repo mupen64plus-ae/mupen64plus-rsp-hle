@@ -73,7 +73,7 @@ static void NAUDIO_02B0(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
 static void NAUDIO_14(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
     uint8_t  flags       = (w1 >> 16);
-    uint16_t gain        = w1;
+    int16_t  gain        = (int16_t)w1;
     uint8_t  select_main = (w2 >> 24);
     uint32_t address     = (w2 & 0xffffff);
 

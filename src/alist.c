@@ -1931,7 +1931,7 @@ void alist_polef(
         uint16_t dmemo,
         uint16_t dmemi,
         uint16_t count,
-        uint16_t gain,
+        int16_t gain,
         int16_t* table,
         uint32_t address)
 {
@@ -2054,9 +2054,13 @@ void alist_polef(
             frame[i] = *alist_s16(hle, dmemi);
 
         for(i = 0; i < 8; ++i) {
-            int32_t accu = frame[i] * gain;
-            accu += h1[i]*l1 + h2_before[i]*l2 + rdot(i, h2, frame);
-            out[i] = clamp_s16(accu >> 14);
+            int64_t accu = (int64_t)frame[i] * gain;
+            int64_t shifted;
+            accu += (int64_t)h1[i] * l1 + (int64_t)h2_before[i] * l2 + rdot(i, h2, frame);
+            shifted = accu >> 14;
+            if (shifted > 32767) shifted = 32767;
+            else if (shifted < -32768) shifted = -32768;
+            out[i] = (int16_t)shifted;
             *alist_s16(hle, (uint16_t)out_off) = out[i];
             out_off = (out_off + 2) & 0xfff;
         }
