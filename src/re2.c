@@ -34,63 +34,91 @@
  **************************************************************************/
 void resize_bilinear_task(struct hle_t* hle)
 {
-    int data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
+    uint32_t data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
 
-    int src_addr = *dram_u32(hle, data_ptr);
-    int dst_addr = *dram_u32(hle, data_ptr + 4);
-    int dst_width = *dram_u32(hle, data_ptr + 8);
-    int dst_height = *dram_u32(hle, data_ptr + 12);
-    int x_ratio = *dram_u32(hle, data_ptr + 16);
-    int y_ratio = *dram_u32(hle, data_ptr + 20);
-#if 0 /* unused, but keep it for documentation purpose */
-    int dst_stride = *dram_u32(hle, data_ptr + 24);
-#endif
-    int src_offset = *dram_u32(hle, data_ptr + 36);
+    uint32_t src_addr = *dram_u32(hle, data_ptr);
+    uint32_t dst_addr = *dram_u32(hle, data_ptr + 4);
+    uint32_t dst_width = *dram_u32(hle, data_ptr + 8);
+    uint32_t dst_height = *dram_u32(hle, data_ptr + 12);
+    uint32_t x_ratio = *dram_u32(hle, data_ptr + 16);
+    uint32_t y_ratio = *dram_u32(hle, data_ptr + 20);
+    uint32_t dst_stride = *dram_u32(hle, data_ptr + 24);
+    uint32_t src_x_acc = *dram_u32(hle, data_ptr + 32);
+    uint32_t src_y_acc = *dram_u32(hle, data_ptr + 36);
+    uint32_t asset_key = *dram_u32(hle, data_ptr + 96);
 
-    int a, b, c ,d, index, y_index, xr, yr, blue, green, red, addr, i, j;
-    long long x, y, x_diff, y_diff, one_min_x_diff, one_min_y_diff;
-    unsigned short pixel;
+    uint32_t src_stride = (asset_key >> 16);
+    int dither_thresh = (int)(asset_key & 0xffff);
+    uint32_t i, j;
+    uint64_t x, y;
+    int prev_b = 0, prev_g = 0, prev_r = 0;
 
-    src_addr += (src_offset >> 16) * (320 * 3);
-    x = y = 0;
+    if (dst_stride == 0)
+        dst_stride = dst_width * 2;
+    if (src_stride == 0)
+        src_stride = 320 * 3;
 
-    for(i = 0; i < dst_height; i++)
+    y = src_y_acc;
+
+    for (i = 0; i < dst_height; i++)
     {
-        yr = (int)(y >> 16);
-        y_diff = y - (yr << 16);
-        one_min_y_diff = 65536 - y_diff;
-        y_index = yr * 320;
-        x = 0;
+        uint32_t yr = (uint32_t)(y >> 16);
+        uint64_t y_diff = y & 0xffff;
+        uint64_t one_min_y_diff = 65536 - y_diff;
+        uint32_t row_src = src_addr + yr * src_stride;
+        uint32_t row_dst = dst_addr + i * dst_stride;
 
-        for(j = 0; j < dst_width; j++)
+        x = src_x_acc;
+
+        for (j = 0; j < dst_width; j++)
         {
-            xr = (int)(x >> 16);
-            x_diff = x - (xr << 16);
-            one_min_x_diff = 65536 - x_diff;
-            index = y_index + xr;
-            addr = src_addr + (index * 3);
+            uint32_t xr = (uint32_t)(x >> 16);
+            uint64_t x_diff = x & 0xffff;
+            uint64_t one_min_x_diff = 65536 - x_diff;
+            uint32_t addr = row_src + xr * 3;
+            uint8_t a[3], b[3], c[3], d[3];
+            uint64_t w00 = one_min_x_diff * one_min_y_diff;
+            uint64_t w01 = x_diff * one_min_y_diff;
+            uint64_t w10 = one_min_x_diff * y_diff;
+            uint64_t w11 = x_diff * y_diff;
+            int blue, green, red;
+            int db, dg, dr;
+            int err_b, err_g, err_r;
+            uint16_t pixel;
 
-            dram_load_u8(hle, (uint8_t*)&a, addr, 3);
-            dram_load_u8(hle, (uint8_t*)&b, (addr + 3), 3);
-            dram_load_u8(hle, (uint8_t*)&c, (addr + (320 * 3)), 3);
-            dram_load_u8(hle, (uint8_t*)&d, (addr + (320 * 3) + 3), 3);
+            dram_load_u8(hle, a, addr, 3);
+            dram_load_u8(hle, b, addr + 3, 3);
+            dram_load_u8(hle, c, addr + src_stride, 3);
+            dram_load_u8(hle, d, addr + src_stride + 3, 3);
 
-            blue = (int)(((a&0xff)*one_min_x_diff*one_min_y_diff + (b&0xff)*x_diff*one_min_y_diff +
-                          (c&0xff)*y_diff*one_min_x_diff         + (d&0xff)*x_diff*y_diff) >> 32);
+            blue  = (int)((a[0] * w00 + b[0] * w01 + c[0] * w10 + d[0] * w11) >> 32);
+            green = (int)((a[1] * w00 + b[1] * w01 + c[1] * w10 + d[1] * w11) >> 32);
+            red   = (int)((a[2] * w00 + b[2] * w01 + c[2] * w10 + d[2] * w11) >> 32);
 
-            green = (int)((((a>>8)&0xff)*one_min_x_diff*one_min_y_diff + ((b>>8)&0xff)*x_diff*one_min_y_diff +
-                           ((c>>8)&0xff)*y_diff*one_min_x_diff         + ((d>>8)&0xff)*x_diff*y_diff) >> 32);
+            /* 1D edge-aware horizontal error-diffusion dither matching retail scale_blit */
+            db = abs(blue - prev_b);
+            dg = abs(green - prev_g);
+            dr = abs(red - prev_r);
+            if (db < dither_thresh && dg < dither_thresh && dr < dither_thresh) {
+                err_b = prev_b & 7;
+                err_g = prev_g & 7;
+                err_r = prev_r & 7;
+            } else {
+                err_b = err_g = err_r = 4;
+            }
 
-            red = (int)((((a>>16)&0xff)*one_min_x_diff*one_min_y_diff + ((b>>16)&0xff)*x_diff*one_min_y_diff +
-                         ((c>>16)&0xff)*y_diff*one_min_x_diff         + ((d>>16)&0xff)*x_diff*y_diff) >> 32);
+            blue  = SATURATE8(blue + err_b);
+            green = SATURATE8(green + err_g);
+            red   = SATURATE8(red + err_r);
 
-            blue = (blue >> 3) & 0x001f;
-            green = (green >> 3) & 0x001f;
-            red = (red >> 3) & 0x001f;
-            pixel = (red << 11) | (green << 6) | (blue << 1) | 1;
+            prev_b = blue;
+            prev_g = green;
+            prev_r = red;
 
-            dram_store_u16(hle, &pixel, dst_addr, 1);
-            dst_addr += 2;
+            pixel = (uint16_t)(((red >> 3) << 11) | ((green >> 3) << 6) | ((blue >> 3) << 1) | 1);
+
+            dram_store_u16(hle, &pixel, row_dst, 1);
+            row_dst += 2;
 
             x += x_ratio;
         }
