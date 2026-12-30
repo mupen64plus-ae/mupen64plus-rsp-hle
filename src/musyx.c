@@ -197,13 +197,12 @@ static void interleave_stage_v2(struct hle_t* hle, musyx_t *musyx,
 
 static int32_t dot4(const int16_t *x, const int16_t *y)
 {
-    size_t i;
-    int32_t accu = 0;
+    int16_t p0 = clamp_s16(vmulf(x[0], y[0]));
+    int16_t p1 = clamp_s16(vmulf(x[1], y[1]));
+    int16_t p2 = clamp_s16(vmulf(x[2], y[2]));
+    int16_t p3 = clamp_s16(vmulf(x[3], y[3]));
 
-    for (i = 0; i < 4; ++i)
-        accu = clamp_s16(accu + (((int32_t)x[i] * (int32_t)y[i]) >> 15));
-
-    return accu;
+    return clamp_s16(clamp_s16(p0 + p1) + clamp_s16(p2 + p3));
 }
 
 /**************************************************************************
@@ -881,8 +880,8 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
         }
 
         for (k = 0; k < 4; ++k) {
-            /* envmix */
-            int32_t accu = (v * (v4_env[k] >> 16)) >> 15;
+            /* envmix (matches RSP vmulf + vmadh) */
+            int32_t accu = vmulf(v, (int16_t)(v4_env[k] >> 16));
             v4[k] = clamp_s16(accu);
             *(v4_dst[k]) = clamp_s16(accu + *(v4_dst[k]));
 
@@ -916,8 +915,7 @@ static void sfx_stage(struct hle_t* hle, mix_sfx_with_main_subframes_t mix_sfx_w
     int16_t delayed[SUBFRAME_SIZE];
     int dpos, dlength;
 
-    const uint32_t pos = idx * SUBFRAME_SIZE;
-
+    uint32_t pos;
     uint32_t cbuffer_ptr;
     uint32_t cbuffer_length;
     uint16_t tap_count;
@@ -935,6 +933,8 @@ static void sfx_stage(struct hle_t* hle, mix_sfx_with_main_subframes_t mix_sfx_w
 
     if (cbuffer_length < SUBFRAME_SIZE)
         return;
+
+    pos = ((uint32_t)idx * SUBFRAME_SIZE) % cbuffer_length;
 
     tap_count      = *dram_u16(hle, sfx_ptr + SFX_TAP_COUNT);
     if (tap_count > 8)
@@ -975,8 +975,9 @@ static void sfx_stage(struct hle_t* hle, mix_sfx_with_main_subframes_t mix_sfx_w
     for (i = 0; i < tap_count; ++i) {
 
         dpos = pos - tap_delays[i];
-        if (dpos <= 0)
+        while (dpos < 0)
             dpos += cbuffer_length;
+        dpos %= cbuffer_length;
         dlength = SUBFRAME_SIZE;
 
         if ((uint32_t)(dpos + SUBFRAME_SIZE) > cbuffer_length) {
@@ -1043,15 +1044,19 @@ static void mix_subframes(int16_t *y, const int16_t *x, int16_t hgain)
 static void mix_fir4(int16_t *y, const int16_t *x, int16_t hgain, const int16_t *hcoeffs)
 {
     unsigned int i;
-    int32_t h[4];
+    int16_t h[4];
 
-    h[0] = (hgain * hcoeffs[0]) >> 15;
-    h[1] = (hgain * hcoeffs[1]) >> 15;
-    h[2] = (hgain * hcoeffs[2]) >> 15;
-    h[3] = (hgain * hcoeffs[3]) >> 15;
+    h[0] = clamp_s16(vmulf(hgain, hcoeffs[0]));
+    h[1] = clamp_s16(vmulf(hgain, hcoeffs[1]));
+    h[2] = clamp_s16(vmulf(hgain, hcoeffs[2]));
+    h[3] = clamp_s16(vmulf(hgain, hcoeffs[3]));
 
     for (i = 0; i < SUBFRAME_SIZE; ++i) {
-        int32_t v = (h[0] * x[i] + h[1] * x[i + 1] + h[2] * x[i + 2] + h[3] * x[i + 3]) >> 15;
+        int16_t p0 = clamp_s16(vmulf(h[0], x[i]));
+        int16_t p1 = clamp_s16(vmulf(h[1], x[i + 1]));
+        int16_t p2 = clamp_s16(vmulf(h[2], x[i + 2]));
+        int16_t p3 = clamp_s16(vmulf(h[3], x[i + 3]));
+        int16_t v = clamp_s16(clamp_s16(p0 + p1) + clamp_s16(p2 + p3));
         y[i] = clamp_s16(y[i] + v);
     }
 }
@@ -1080,7 +1085,7 @@ static void interleave_stage_v1(struct hle_t* hle, musyx_t *musyx, uint32_t outp
         uint16_t l = clamp_s16(*(left++)  + base_left);
         uint16_t r = clamp_s16(*(right++) + base_right);
 
-        *(dst++) = (l << 16) | r;
+        *(dst++) = ((uint32_t)l << 16) | r;
     }
 }
 
@@ -1128,7 +1133,7 @@ static void interleave_stage_v2(struct hle_t* hle, musyx_t *musyx,
     for(i = 0; i < SUBFRAME_SIZE; ++i) {
         uint16_t l = musyx->left[i];
         uint16_t r = musyx->right[i];
-        *(dst++) = (l << 16) | r;
+        *(dst++) = ((uint32_t)l << 16) | r;
     }
 
     /* writeback subframe @ptr_1c */
