@@ -153,7 +153,7 @@ void alist_iirf(
 void alist_overload(
         struct hle_t* hle,
         uint16_t dmem,
-        int16_t count,
+        uint16_t count,
         int16_t gain,
         uint16_t attenuation);
 

@@ -1795,66 +1795,78 @@ void alist_iirf(
         int16_t* table,
         uint32_t address)
 {
-    int16_t *dst = (int16_t*)(hle->alist_buffer + dmemo);
+    uint32_t out_off = dmemo & 0xffe;
+    uint32_t rem;
     int32_t i, prev;
     int16_t frame[8];
     int16_t ibuf[4];
     uint16_t index = 7;
 
+    if (count == 0)
+        return;
 
-    count = align(count, 16);
+    rem = align(count, 16);
+    if (rem > 0x1000)
+        rem = 0x1000;
 
-    if(init)
+    if (init)
     {
-        for(i = 0; i < 8; ++i)
+        for (i = 0; i < 8; ++i)
             frame[i] = 0;
         ibuf[1] = 0;
         ibuf[2] = 0;
     }
     else
     {
-        frame[6] = *dram_u16(hle, address + 4);
-        frame[7] = *dram_u16(hle, address + 6);
-        ibuf[1] = (int16_t)*dram_u16(hle, address + 8);
-        ibuf[2] = (int16_t)*dram_u16(hle, address + 10);
+        /* Hardware DMA is 8 bytes: x[n-2], x[n-1] at +0/+2; y[n-2], y[n-1] at +4/+6 */
+        ibuf[1]  = (int16_t)*dram_u16(hle, address + 0);
+        ibuf[2]  = (int16_t)*dram_u16(hle, address + 2);
+        frame[6] = (int16_t)*dram_u16(hle, address + 4);
+        frame[7] = (int16_t)*dram_u16(hle, address + 6);
     }
 
     prev = vmulf(table[9], frame[6]) * 2;
     do
     {
-        for(i = 0; i < 8; ++i)
+        for (i = 0; i < 8; ++i)
         {
             int32_t accu;
-            ibuf[index&3] = *alist_s16(hle, dmemi);
+            int16_t out_s;
+            ibuf[index & 3] = *alist_s16(hle, dmemi);
 
-            accu = prev + vmulf(table[0], ibuf[index&3]) + vmulf(table[1], ibuf[(index-1)&3]) + vmulf(table[0], ibuf[(index-2)&3]);
+            accu = prev + vmulf(table[0], ibuf[index & 3])
+                        + vmulf(table[1], ibuf[(index - 1) & 3])
+                        + vmulf(table[0], ibuf[(index - 2) & 3]);
             accu += vmulf(table[8], frame[index]) * 2;
             prev = vmulf(table[9], frame[index]) * 2;
-            dst[i^S] = frame[i] = accu;
+            out_s = clamp_s16(accu);
+            frame[i] = out_s;
+            *alist_s16(hle, (uint16_t)out_off) = out_s;
 
-            index=(index+1)&7;
+            index = (index + 1) & 7;
             dmemi += 2;
+            out_off = (out_off + 2) & 0xfff;
         }
-        dst += 8;
-        count -= 0x10;
-    } while (count > 0);
+        rem -= 0x10;
+    } while (rem != 0);
 
-    dram_store_u16(hle, (uint16_t*)&frame[6], address + 4, 2);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-2)&3], address+8, 1);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-1)&3], address+10, 1);
+    dram_store_u16(hle, (uint16_t*)&ibuf[(index - 2) & 3], address + 0, 1);
+    dram_store_u16(hle, (uint16_t*)&ibuf[(index - 1) & 3], address + 2, 1);
+    dram_store_u16(hle, (uint16_t*)&frame[6],              address + 4, 2);
 }
 
 /* Perform a clamped gain, then attenuate it back by an amount */
-void alist_overload(struct hle_t* hle, uint16_t dmem, int16_t count, int16_t gain, uint16_t attenuation)
+void alist_overload(struct hle_t* hle, uint16_t dmem, uint16_t count, int16_t gain, uint16_t attenuation)
 {
-    int16_t accu;
-    int16_t * sample = (int16_t*)(hle->alist_buffer + dmem);
+    uint32_t samples = count >> 1;
+    uint32_t off = dmem & 0xffe;
 
-    while (count != 0)
+    while (samples != 0)
     {
-        accu = clamp_s16(*sample * gain);
-        *sample = (accu * attenuation) >> 16;
-        sample++;
-        count --;
+        int16_t *p = alist_s16(hle, (uint16_t)off);
+        int16_t accu = clamp_s16((int32_t)(*p) * gain);
+        *p = (int16_t)(((int32_t)accu * attenuation) >> 16);
+        off = (off + 2) & 0xfff;
+        --samples;
     }
 }

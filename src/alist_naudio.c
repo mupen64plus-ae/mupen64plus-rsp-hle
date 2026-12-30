@@ -77,9 +77,8 @@ static void NAUDIO_14(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint8_t  select_main = (w2 >> 24);
     uint32_t address     = (w2 & 0xffffff);
 
-    uint16_t dmem = (select_main == 0) ? NAUDIO_MAIN : NAUDIO_MAIN2;
-
     if (hle->alist_naudio.table[0] == 0 && hle->alist_naudio.table[1] == 0) {
+        uint16_t dmem = (select_main == 0) ? NAUDIO_MAIN : NAUDIO_MAIN2;
         alist_polef(
                 hle,
                 flags & A_INIT,
@@ -92,6 +91,8 @@ static void NAUDIO_14(struct hle_t* hle, uint32_t w1, uint32_t w2)
     }
     else
     {
+        /* IIRF branch takes the DMEM offset from w1 & 0xfff (asp.s:874-877) */
+        uint16_t dmem = (uint16_t)(((w1 & 0xfff) + NAUDIO_MAIN) & 0xfff);
         alist_iirf(
                 hle,
                 flags & A_INIT,
@@ -101,7 +102,6 @@ static void NAUDIO_14(struct hle_t* hle, uint32_t w1, uint32_t w2)
                 hle->alist_naudio.table,
                 address);
     }
-
 }
 
 static void SETVOL(struct hle_t* hle, uint32_t w1, uint32_t w2)
