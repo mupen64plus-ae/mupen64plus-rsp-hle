@@ -369,8 +369,14 @@ static ucode_func_t try_normal_task_detection(struct hle_t* hle)
     case 0x450f:
         return &resize_bilinear_task;
 
+    case 0x39c1:
+        return &decode_video_frame_16_task;
+
     case 0x3b44:
         return &decode_video_frame_task;
+
+    case 0x42e5:
+        return &fill_video_double_buffer_16_task;
 
     case 0x3d84:
         return &fill_video_double_buffer_task;

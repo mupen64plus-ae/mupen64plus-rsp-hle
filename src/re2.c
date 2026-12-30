@@ -19,7 +19,6 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -128,42 +127,120 @@ void resize_bilinear_task(struct hle_t* hle)
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
-static uint32_t YCbCr_to_RGBA(uint8_t Y, uint8_t Cb, uint8_t Cr)
+static void YCbCr_to_RGB(uint8_t Y, uint8_t Cb, uint8_t Cr,
+                         int *out_r, int *out_g, int *out_b)
 {
     int r, g, b;
 
     r = (int)(((double)Y * 0.582199097) + (0.701004028 * (double)(Cr - 128)));
     g = (int)(((double)Y * 0.582199097) - (0.357070923 * (double)(Cr - 128)) - (0.172073364 * (double)(Cb - 128)));
     b = (int)(((double)Y * 0.582199097) + (0.886001587 * (double)(Cb - 128)));
-    
-    r = SATURATE8(r);
-    g = SATURATE8(g);
-    b = SATURATE8(b);
-    
-    return (r << 24) | (g << 16) | (b << 8) | 0;
+
+    *out_r = SATURATE8(r);
+    *out_g = SATURATE8(g);
+    *out_b = SATURATE8(b);
+}
+
+static uint32_t YCbCr_to_RGBA(uint8_t Y, uint8_t Cb, uint8_t Cr)
+{
+    int r, g, b;
+    YCbCr_to_RGB(Y, Cb, Cr, &r, &g, &b);
+    return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | 0;
+}
+
+static uint16_t YCbCr_to_RGBA5551(uint8_t Y, uint8_t Cb, uint8_t Cr)
+{
+    int r, g, b;
+    YCbCr_to_RGB(Y, Cb, Cr, &r, &g, &b);
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1);
+}
+
+void decode_video_frame_16_task(struct hle_t* hle)
+{
+    uint32_t data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
+
+    uint32_t pLuminance = *dram_u32(hle, data_ptr);
+    uint32_t pCb = *dram_u32(hle, data_ptr + 4);
+    uint32_t pCr = *dram_u32(hle, data_ptr + 8);
+    uint32_t pDestination = *dram_u32(hle, data_ptr + 12);
+    uint32_t nMovieWidth = *dram_u32(hle, data_ptr + 16);
+    uint32_t nMovieHeight = *dram_u32(hle, data_ptr + 20);
+    uint32_t nRowsPerDMEM = *dram_u32(hle, data_ptr + 24);
+    uint32_t nScreenDMAIncrement = *dram_u32(hle, data_ptr + 36);
+
+    uint32_t row_stride;
+    uint32_t i, j;
+    uint8_t Y, Cb, Cr;
+    uint16_t pixel;
+    uint32_t pY_1st_row, pY_2nd_row, pDest_1st_row, pDest_2nd_row;
+
+    if (nRowsPerDMEM == 0)
+        nRowsPerDMEM = 4;
+    row_stride = nScreenDMAIncrement / nRowsPerDMEM;
+
+    for (i = 0; i < nMovieHeight; i += 2)
+    {
+        pY_1st_row = pLuminance;
+        pY_2nd_row = pLuminance + nMovieWidth;
+        pDest_1st_row = pDestination;
+        pDest_2nd_row = pDestination + row_stride;
+
+        for (j = 0; j < nMovieWidth; j += 2)
+        {
+            dram_load_u8(hle, &Cb, pCb++, 1);
+            dram_load_u8(hle, &Cr, pCr++, 1);
+
+            /* 1st row */
+            dram_load_u8(hle, &Y, pY_1st_row++, 1);
+            pixel = YCbCr_to_RGBA5551(Y, Cb, Cr);
+            dram_store_u16(hle, &pixel, pDest_1st_row, 1);
+            pDest_1st_row += 2;
+
+            dram_load_u8(hle, &Y, pY_1st_row++, 1);
+            pixel = YCbCr_to_RGBA5551(Y, Cb, Cr);
+            dram_store_u16(hle, &pixel, pDest_1st_row, 1);
+            pDest_1st_row += 2;
+
+            /* 2nd row */
+            dram_load_u8(hle, &Y, pY_2nd_row++, 1);
+            pixel = YCbCr_to_RGBA5551(Y, Cb, Cr);
+            dram_store_u16(hle, &pixel, pDest_2nd_row, 1);
+            pDest_2nd_row += 2;
+
+            dram_load_u8(hle, &Y, pY_2nd_row++, 1);
+            pixel = YCbCr_to_RGBA5551(Y, Cb, Cr);
+            dram_store_u16(hle, &pixel, pDest_2nd_row, 1);
+            pDest_2nd_row += 2;
+        }
+
+        pLuminance += (nMovieWidth << 1);
+        pDestination += (row_stride << 1);
+    }
+
+    rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
 void decode_video_frame_task(struct hle_t* hle)
 {
-    int data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
+    uint32_t data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
 
-    int pLuminance = *dram_u32(hle, data_ptr);
-    int pCb = *dram_u32(hle, data_ptr + 4);
-    int pCr = *dram_u32(hle, data_ptr + 8);
-    int pDestination = *dram_u32(hle, data_ptr + 12);
-    int nMovieWidth = *dram_u32(hle, data_ptr + 16);
-    int nMovieHeight = *dram_u32(hle, data_ptr + 20);
+    uint32_t pLuminance = *dram_u32(hle, data_ptr);
+    uint32_t pCb = *dram_u32(hle, data_ptr + 4);
+    uint32_t pCr = *dram_u32(hle, data_ptr + 8);
+    uint32_t pDestination = *dram_u32(hle, data_ptr + 12);
+    uint32_t nMovieWidth = *dram_u32(hle, data_ptr + 16);
+    uint32_t nMovieHeight = *dram_u32(hle, data_ptr + 20);
 #if 0 /* unused, but keep it for documentation purpose */
-    int nRowsPerDMEM = *dram_u32(hle, data_ptr + 24);
-    int nDMEMPerFrame = *dram_u32(hle, data_ptr + 28);
-    int nLengthSkipCount = *dram_u32(hle, data_ptr + 32);
+    uint32_t nRowsPerDMEM = *dram_u32(hle, data_ptr + 24);
+    uint32_t nDMEMPerFrame = *dram_u32(hle, data_ptr + 28);
+    uint32_t nLengthSkipCount = *dram_u32(hle, data_ptr + 32);
 #endif
-    int nScreenDMAIncrement = *dram_u32(hle, data_ptr + 36);
+    uint32_t nScreenDMAIncrement = *dram_u32(hle, data_ptr + 36);
 
-    int i, j;
+    uint32_t i, j;
     uint8_t Y, Cb, Cr;
     uint32_t pixel;
-    int pY_1st_row, pY_2nd_row, pDest_1st_row, pDest_2nd_row;
+    uint32_t pY_1st_row, pY_2nd_row, pDest_1st_row, pDest_2nd_row;
 
     for (i = 0; i < nMovieHeight; i += 2)
     {
@@ -174,27 +251,27 @@ void decode_video_frame_task(struct hle_t* hle)
 
         for (j = 0; j < nMovieWidth; j += 2)
         {
-            dram_load_u8(hle, (uint8_t*)&Cb, pCb++, 1);
-            dram_load_u8(hle, (uint8_t*)&Cr, pCr++, 1);
+            dram_load_u8(hle, &Cb, pCb++, 1);
+            dram_load_u8(hle, &Cr, pCr++, 1);
 
             /*1st row*/
-            dram_load_u8(hle, (uint8_t*)&Y, pY_1st_row++, 1);
+            dram_load_u8(hle, &Y, pY_1st_row++, 1);
             pixel = YCbCr_to_RGBA(Y, Cb, Cr);
             dram_store_u32(hle, &pixel, pDest_1st_row, 1);
             pDest_1st_row += 4;
 
-            dram_load_u8(hle, (uint8_t*)&Y, pY_1st_row++, 1);
+            dram_load_u8(hle, &Y, pY_1st_row++, 1);
             pixel = YCbCr_to_RGBA(Y, Cb, Cr);
             dram_store_u32(hle, &pixel, pDest_1st_row, 1);
             pDest_1st_row += 4;
 
             /*2nd row*/
-            dram_load_u8(hle, (uint8_t*)&Y, pY_2nd_row++, 1);
+            dram_load_u8(hle, &Y, pY_2nd_row++, 1);
             pixel = YCbCr_to_RGBA(Y, Cb, Cr);
             dram_store_u32(hle, &pixel, pDest_2nd_row, 1);
             pDest_2nd_row += 4;
 
-            dram_load_u8(hle, (uint8_t*)&Y, pY_2nd_row++, 1);
+            dram_load_u8(hle, &Y, pY_2nd_row++, 1);
             pixel = YCbCr_to_RGBA(Y, Cb, Cr);
             dram_store_u32(hle, &pixel, pDest_2nd_row, 1);
             pDest_2nd_row += 4;
@@ -207,45 +284,90 @@ void decode_video_frame_task(struct hle_t* hle)
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
+void fill_video_double_buffer_16_task(struct hle_t* hle)
+{
+    uint32_t data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
+
+    uint32_t pSrc = *dram_u32(hle, data_ptr);
+    uint32_t pDest = *dram_u32(hle, data_ptr + 0x4);
+    uint32_t src_slice_bytes = *dram_u32(hle, data_ptr + 0x8);
+    uint32_t lines_per_slice = *dram_u32(hle, data_ptr + 0xc);
+    uint32_t slice_count = *dram_u32(hle, data_ptr + 0x10);
+    uint32_t dst_slice_bytes = *dram_u32(hle, data_ptr + 0x1c);
+
+    uint32_t width, height, stride, i, j;
+
+    if (lines_per_slice == 0) {
+        rsp_break(hle, SP_STATUS_TASKDONE);
+        return;
+    }
+
+    width = src_slice_bytes / lines_per_slice;
+    height = slice_count * lines_per_slice;
+    stride = dst_slice_bytes / lines_per_slice;
+
+    for (i = 0; i < height; i++)
+    {
+        for (j = 0; j < width; j += 2)
+        {
+            uint16_t pixel1 = *dram_u16(hle, pSrc + j);
+            uint16_t pixel2 = *dram_u16(hle, pDest + j);
+
+            uint16_t r = (uint16_t)((((pixel1 >> 11) & 0x1f) + ((pixel2 >> 11) & 0x1f) + 1) >> 1);
+            uint16_t g = (uint16_t)((((pixel1 >> 6)  & 0x1f) + ((pixel2 >> 6)  & 0x1f) + 1) >> 1);
+            uint16_t b = (uint16_t)((((pixel1 >> 1)  & 0x1f) + ((pixel2 >> 1)  & 0x1f) + 1) >> 1);
+
+            uint16_t pixel = (uint16_t)((r << 11) | (g << 6) | (b << 1) | 1);
+            dram_store_u16(hle, &pixel, pDest + j, 1);
+        }
+        pSrc += stride;
+        pDest += stride;
+    }
+
+    rsp_break(hle, SP_STATUS_TASKDONE);
+}
+
 void fill_video_double_buffer_task(struct hle_t* hle)
 {
-    int data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
+    uint32_t data_ptr = *dmem_u32(hle, TASK_UCODE_DATA);
 
-    int pSrc = *dram_u32(hle, data_ptr);
-    int pDest = *dram_u32(hle, data_ptr + 0x4);
-    int width = *dram_u32(hle, data_ptr + 0x8) >> 1;
-    int height = *dram_u32(hle, data_ptr + 0x10) << 1;
-    int stride = *dram_u32(hle, data_ptr + 0x1c) >> 1;
+    uint32_t pSrc = *dram_u32(hle, data_ptr);
+    uint32_t pDest = *dram_u32(hle, data_ptr + 0x4);
+    uint32_t src_slice_bytes = *dram_u32(hle, data_ptr + 0x8);
+    uint32_t lines_per_slice = *dram_u32(hle, data_ptr + 0xc);
+    uint32_t slice_count = *dram_u32(hle, data_ptr + 0x10);
+    uint32_t dst_slice_bytes = *dram_u32(hle, data_ptr + 0x1c);
 
-    assert((*dram_u32(hle, data_ptr + 0x28) >> 16) == 0x8000);
-
-#if 0 /* unused, but keep it for documentation purpose */
-    int arg3 = *dram_u32(hle, data_ptr + 0xc);
-    int arg5 = *dram_u32(hle, data_ptr + 0x14);
-    int arg6 = *dram_u32(hle, data_ptr + 0x18);
-#endif
-
-    int i, j;
-    int r, g, b;
+    uint32_t width, height, stride, i, j;
+    uint32_t r, g, b;
     uint32_t pixel, pixel1, pixel2;
 
-    for(i = 0; i < height; i++)
+    if (lines_per_slice == 0) {
+        rsp_break(hle, SP_STATUS_TASKDONE);
+        return;
+    }
+
+    width = src_slice_bytes / lines_per_slice;
+    height = slice_count * lines_per_slice;
+    stride = dst_slice_bytes / lines_per_slice;
+
+    for (i = 0; i < height; i++)
     {
-      for(j = 0; j < width; j=j+4)
-      {
-        pixel1 = *dram_u32(hle, pSrc+j);
-        pixel2 = *dram_u32(hle, pDest+j);
-      
-        r = (((pixel1 >> 24) & 0xff) + ((pixel2 >> 24) & 0xff)) >> 1;
-        g = (((pixel1 >> 16) & 0xff) + ((pixel2 >> 16) & 0xff)) >> 1;
-        b = (((pixel1 >> 8) & 0xff) + ((pixel2 >> 8) & 0xff)) >> 1;
-      
-        pixel = (r << 24) | (g << 16) | (b << 8) | 0;
-      
-        dram_store_u32(hle, &pixel, pDest+j, 1);
-      }
-      pSrc += stride;
-      pDest += stride;
+        for (j = 0; j < width; j += 4)
+        {
+            pixel1 = *dram_u32(hle, pSrc + j);
+            pixel2 = *dram_u32(hle, pDest + j);
+
+            r = (((pixel1 >> 24) & 0xff) + ((pixel2 >> 24) & 0xff)) >> 1;
+            g = (((pixel1 >> 16) & 0xff) + ((pixel2 >> 16) & 0xff)) >> 1;
+            b = (((pixel1 >> 8)  & 0xff) + ((pixel2 >> 8)  & 0xff)) >> 1;
+
+            pixel = (r << 24) | (g << 16) | (b << 8) | 0;
+
+            dram_store_u32(hle, &pixel, pDest + j, 1);
+        }
+        pSrc += stride;
+        pDest += stride;
     }
 
     rsp_break(hle, SP_STATUS_TASKDONE);
