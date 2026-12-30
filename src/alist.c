@@ -1268,7 +1268,7 @@ void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count
     }
 }
 
-void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain)
+void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, uint8_t gain)
 {
     uint32_t samples = count >> 1;
     uint32_t off = dmem & 0xffe;
@@ -1276,12 +1276,15 @@ void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain
     if (samples == 0)
         return;
 
+    if (samples > 0x800)
+        samples = 0x800;
+
     if ((off & 3) == 0 && off + samples * 2 <= 0x1000) {
         int16_t *dst = (int16_t*)(hle->alist_buffer + off);
 
 #ifdef M64P_RSP_HLE_NEON
         {
-            int16_t g16 = (int16_t)gain;
+            int16_t g16 = (int16_t)(uint16_t)gain;
             while (samples >= 8) {
                 int16x8_t v = vld1q_s16(dst);
                 int32x4_t lo = vmull_n_s16(vget_low_s16(v), g16);
@@ -1294,7 +1297,7 @@ void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain
 #endif
 
         while(samples != 0) {
-            *dst = clamp_s16(*dst * gain >> 4);
+            *dst = clamp_s16(((int32_t)(*dst) * (int32_t)gain) >> 4);
 
             ++dst;
             --samples;
@@ -1302,10 +1305,34 @@ void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain
     } else {
         while (samples != 0) {
             int16_t *p = alist_s16(hle, (uint16_t)off);
-            *p = clamp_s16(*p * gain >> 4);
+            *p = clamp_s16(((int32_t)(*p) * (int32_t)gain) >> 4);
             off = (off + 2) & 0xfff;
             --samples;
         }
+    }
+}
+
+void alist_unk19(struct hle_t* hle, uint16_t dmem, uint16_t gain_dmem, uint16_t count)
+{
+    int16_t mul[32];
+    uint32_t rem;
+    uint32_t off = dmem & 0xffe;
+    unsigned i;
+
+    for (i = 0; i < 32; ++i)
+        mul[i] = *alist_s16(hle, (uint16_t)(gain_dmem + i * 2));
+
+    rem = (count == 0) ? 64 : align(count, 64);
+    if (rem > 0x1000)
+        rem = 0x1000;
+
+    while (rem != 0) {
+        for (i = 0; i < 32; ++i) {
+            int16_t *p = alist_s16(hle, (uint16_t)off);
+            *p = clamp_s16((int32_t)(*p) * (int32_t)mul[i]);
+            off = (off + 2) & 0xfff;
+        }
+        rem -= 64;
     }
 }
 
@@ -1382,31 +1409,15 @@ static void alist_resample_save(struct hle_t* hle, uint32_t address, uint16_t po
     *dram_u16(hle, address + 8) = pitch_accu;
 }
 
-void alist_resample(
+static void alist_resample_core(
         struct hle_t* hle,
-        bool init,
-        bool flag2,
-        uint16_t dmemo,
-        uint16_t dmemi,
+        uint16_t opos,
+        uint16_t ipos,
         uint16_t count,
         uint32_t pitch,     /* Q16.16 */
+        uint32_t pitch_accu,
         uint32_t address)
 {
-    uint32_t pitch_accu;
-
-    uint16_t ipos = dmemi >> 1;
-    uint16_t opos = dmemo >> 1;
-    count >>= 1;
-    ipos -= 4;
-
-    if (flag2)
-        HleWarnMessage(hle->user_defined, "alist_resample: flag2 is not implemented");
-
-    if (init)
-        alist_resample_reset(hle, ipos, &pitch_accu);
-    else
-        alist_resample_load(hle, address, ipos, &pitch_accu);
-
 #ifdef M64P_RSP_HLE_NEON
     if (count >= 4 && ipos < 0x800 && (opos & 1) == 0 &&
         (uint32_t)opos + count <= 0x800) {
@@ -1487,6 +1498,85 @@ void alist_resample(
     }
 
     alist_resample_save(hle, address, ipos, pitch_accu);
+}
+
+void alist_resample(
+        struct hle_t* hle,
+        bool init,
+        bool flag2,
+        uint16_t dmemo,
+        uint16_t dmemi,
+        uint16_t count,
+        uint32_t pitch,     /* Q16.16 */
+        uint32_t address)
+{
+    uint32_t pitch_accu;
+    uint16_t ipos = (uint16_t)((dmemi >> 1) - 4);
+    uint16_t opos = dmemo >> 1;
+
+    if (flag2)
+        HleWarnMessage(hle->user_defined, "alist_resample: flag2 is not implemented");
+
+    if (init)
+        alist_resample_reset(hle, ipos, &pitch_accu);
+    else
+        alist_resample_load(hle, address, ipos, &pitch_accu);
+
+    alist_resample_core(hle, opos, ipos, count >> 1, pitch, pitch_accu, address);
+}
+
+void alist_resample_nead(
+        struct hle_t* hle,
+        uint8_t flags,
+        uint16_t dmemo,
+        uint16_t dmemi,
+        uint16_t count,
+        uint32_t pitch,     /* Q16.16 */
+        uint32_t address)
+{
+    int16_t hist[4];
+    uint32_t pitch_accu;
+    uint16_t ipos;
+    uint16_t opos = dmemo >> 1;
+
+    if (flags & A_INIT) {
+        hist[0] = hist[1] = hist[2] = hist[3] = 0;
+        pitch_accu = 0;
+    } else {
+        hist[0] = (int16_t)*dram_u16(hle, address + 0);
+        hist[1] = (int16_t)*dram_u16(hle, address + 2);
+        hist[2] = (int16_t)*dram_u16(hle, address + 4);
+        hist[3] = (int16_t)*dram_u16(hle, address + 6);
+        pitch_accu = *dram_u16(hle, address + 8);
+    }
+
+    /* Per sf64_aspMain 0x15ac..0x1608 and oot_aspMain 0x1540..0x159c:
+     * - flags & 2: 2x-decimated history [s0, s2] at dmemi - 4 (ipos - 2)
+     * - flags & 4: 2x-duplicated history [s0,s0,s1,s1,s2,s2,s3,s3] at dmemi - 16 (ipos - 8)
+     * - default:   4-sample history [s0, s1, s2, s3] at dmemi - 8 (ipos - 4) */
+    if (flags & 0x2) {
+        ipos = (uint16_t)((dmemi >> 1) - 2);
+        *sample(hle, ipos + 0) = hist[0];
+        *sample(hle, ipos + 1) = hist[2];
+    } else if (flags & 0x4) {
+        ipos = (uint16_t)((dmemi >> 1) - 8);
+        *sample(hle, ipos + 0) = hist[0];
+        *sample(hle, ipos + 1) = hist[0];
+        *sample(hle, ipos + 2) = hist[1];
+        *sample(hle, ipos + 3) = hist[1];
+        *sample(hle, ipos + 4) = hist[2];
+        *sample(hle, ipos + 5) = hist[2];
+        *sample(hle, ipos + 6) = hist[3];
+        *sample(hle, ipos + 7) = hist[3];
+    } else {
+        ipos = (uint16_t)((dmemi >> 1) - 4);
+        *sample(hle, ipos + 0) = hist[0];
+        *sample(hle, ipos + 1) = hist[1];
+        *sample(hle, ipos + 2) = hist[2];
+        *sample(hle, ipos + 3) = hist[3];
+    }
+
+    alist_resample_core(hle, opos, ipos, count >> 1, pitch, pitch_accu, address);
 }
 
 void alist_resample_zoh(
@@ -1646,6 +1736,45 @@ void alist_adpcm(
 
             dmemo = adpcm_store_frame16(hle, dmemo, last_frame);
             count -= 32;
+        }
+    }
+
+    dram_store_u16(hle, (uint16_t*)last_frame, last_frame_address, 16);
+}
+
+void alist_s8dec(
+        struct hle_t* hle,
+        bool init,
+        bool loop,
+        uint16_t dmemo,
+        uint16_t dmemi,
+        uint16_t count,
+        uint32_t loop_address,
+        uint32_t last_frame_address)
+{
+    int16_t last_frame[16];
+    uint32_t rem;
+
+    if (init)
+        memset(last_frame, 0, sizeof(last_frame));
+    else
+        dram_load_u16(hle, (uint16_t*)last_frame, (loop) ? loop_address : last_frame_address, 16);
+
+    dmemo = adpcm_store_frame16(hle, dmemo, last_frame);
+
+    if (count != 0) {
+        rem = align(count, 32);
+        if (rem > 0x1000)
+            rem = 0x1000;
+
+        while (rem != 0) {
+            unsigned i;
+            for (i = 0; i < 16; ++i) {
+                uint8_t byte = *alist_u8(hle, dmemi++);
+                last_frame[i] = (int16_t)((uint16_t)byte << 8);
+            }
+            dmemo = adpcm_store_frame16(hle, dmemo, last_frame);
+            rem -= 32;
         }
     }
 

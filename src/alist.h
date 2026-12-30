@@ -95,8 +95,19 @@ void alist_envmix_nead(
         const int16_t *xors);
 
 void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, int16_t gain);
-void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain);
+void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, uint8_t gain);
 void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count);
+void alist_unk19(struct hle_t* hle, uint16_t dmem, uint16_t gain_dmem, uint16_t count);
+
+void alist_s8dec(
+        struct hle_t* hle,
+        bool init,
+        bool loop,
+        uint16_t dmemo,
+        uint16_t dmemi,
+        uint16_t count,
+        uint32_t loop_address,
+        uint32_t last_frame_address);
 
 void alist_adpcm(
         struct hle_t* hle,
@@ -114,6 +125,12 @@ void alist_resample(
         struct hle_t* hle, 
         bool init,
         bool flag2,
+        uint16_t dmemo, uint16_t dmemi, uint16_t count,
+        uint32_t pitch, uint32_t address);
+
+void alist_resample_nead(
+        struct hle_t* hle,
+        uint8_t flags,
         uint16_t dmemo, uint16_t dmemi, uint16_t count,
         uint32_t pitch, uint32_t address);
 

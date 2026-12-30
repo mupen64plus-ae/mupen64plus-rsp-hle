@@ -138,10 +138,9 @@ static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t pitch   = w1;
     uint32_t address = (w2 & 0xffffff);
 
-    alist_resample(
+    alist_resample_nead(
             hle,
-            flags & 0x1,
-            false,          /* TODO: check which ABI supports it */
+            flags,
             hle->alist_nead.out,
             hle->alist_nead.in,
             (hle->alist_nead.count + 0xf) & ~0xf,
@@ -331,11 +330,40 @@ static void ADDMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
 
 static void HILOGAIN(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
-    int8_t   gain  = (w1 >> 16); /* Q4.4 signed */
-    uint16_t count = w1 & 0xfff;
+    uint8_t  gain  = (w1 >> 16); /* UQ4.4 unsigned (oot_aspMain 0x1c5c..0x1ca8) */
+    uint16_t count = w1 & 0xffff;
     uint16_t dmem  = (w2 >> 16);
+    uint32_t bytes = (count == 0) ? 32 : align(count, 32);
 
-    alist_multQ44(hle, dmem, count, gain);
+    if (bytes > 0x1000)
+        bytes = 0x1000;
+
+    alist_multQ44(hle, dmem, (uint16_t)bytes, gain);
+}
+
+static void S8DEC(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    uint8_t  flags   = (w1 >> 16);
+    uint32_t address = (w2 & 0xffffff);
+
+    alist_s8dec(
+            hle,
+            flags & A_INIT,
+            flags & A_LOOP,
+            hle->alist_nead.out,
+            hle->alist_nead.in,
+            hle->alist_nead.count,
+            hle->alist_nead.loop,
+            address);
+}
+
+static void UNK19(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    uint16_t count     = w1 & 0xffff;
+    uint16_t dmem      = (w2 >> 16);
+    uint16_t gain_dmem = (uint16_t)((w2 & 0xffff) + ((w1 >> 16) & 0xff));
+
+    alist_unk19(hle, dmem, gain_dmem, count);
 }
 
 static void FILTER(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -416,8 +444,8 @@ void alist_process_nead_sf(struct hle_t* hle)
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_SF,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      SPNOOP,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC,
+        HILOGAIN,       UNK19,          DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -433,8 +461,8 @@ void alist_process_nead_sfj(struct hle_t* hle)
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_SF,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC,
+        HILOGAIN,       UNK19,          DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -450,8 +478,8 @@ void alist_process_nead_fz(struct hle_t* hle)
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     SPNOOP,         SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_SF,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
-        SPNOOP,         UNKNOWN,        DUPLICATE,      SPNOOP,
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC,
+        SPNOOP,         UNK19,          DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -467,8 +495,8 @@ void alist_process_nead_wrjb(struct hle_t* hle)
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     SPNOOP,         SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_SF,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      FILTER,
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC,
+        HILOGAIN,       UNK19,          DUPLICATE,      FILTER,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -484,7 +512,7 @@ void alist_process_nead_ys(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
@@ -499,7 +527,7 @@ void alist_process_nead_1080(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
@@ -514,7 +542,7 @@ void alist_process_nead_oot(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
@@ -529,7 +557,7 @@ void alist_process_nead_mm(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
@@ -544,7 +572,7 @@ void alist_process_nead_mmb(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
@@ -559,7 +587,7 @@ void alist_process_nead_ac(struct hle_t* hle)
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
-        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
+        LOADBUFF,       SAVEBUFF,       ENVSETUP2,      S8DEC
     };
 
     alist_process(hle, ABI, 0x18);
