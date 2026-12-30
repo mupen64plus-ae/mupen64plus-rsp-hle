@@ -112,6 +112,13 @@ enum {
     SFX_FIR4_HCOEFFS    = 0x40
 };
 
+enum {
+    MIXCMD_GAINS        = 0x00,
+    MIXCMD_COEFFS       = 0x08,
+    MIXCMD_BUF          = 0x10,
+    MIXCMD_SIZE         = 0x18
+};
+
 
 /* struct definition */
 typedef struct {
@@ -140,6 +147,8 @@ static void update_base_vol(struct hle_t* hle, int32_t *base_vol,
 
 static void init_subframes_v1(musyx_t *musyx);
 static void init_subframes_v2(musyx_t *musyx);
+static void mix_substudios_v2(struct hle_t* hle, musyx_t *musyx,
+                              uint32_t ptr_10, uint8_t mask_14, uint32_t ptr_24);
 
 static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
                             uint32_t voice_ptr, uint32_t last_sample_ptr);
@@ -303,12 +312,8 @@ void musyx_v2_task(struct hle_t* hle)
         update_base_vol(hle, musyx.base_vol, voice_mask, last_sample_ptr, mask_15, ptr_24);
         init_subframes_v2(&musyx);
 
-        if (ptr_10) {
-            /* TODO */
-            HleWarnMessage(hle->user_defined,
-                           "ptr_10=%08x mask_14=%02x ptr_24=%08x",
-                           ptr_10, mask_14, ptr_24);
-        }
+        if (ptr_10 != 0 && mask_14 != 0)
+            mix_substudios_v2(hle, &musyx, ptr_10, mask_14, ptr_24);
 
         /* active voices get mixed into L,R,cc0,e50 subframes (optional) */
         output_ptr = voice_stage(hle, &musyx, voice_ptr, last_sample_ptr);
@@ -452,6 +457,93 @@ static void init_subframes_v2(musyx_t *musyx)
 
         for(k = 0; k < 4; ++k)
             *(subframes[k]++) = values[k];
+    }
+}
+
+/* MusyX v2 sub-studio send mixer (IMEM overlay 6: ptr_10 / mask_14 / ptr_24) */
+static void mix_substudios_v2(struct hle_t* hle, musyx_t *musyx,
+                              uint32_t ptr_10, uint8_t mask_14, uint32_t ptr_24)
+{
+    unsigned ci, ch, i;
+
+    for (ci = 0; ci < 4; ++ci) {
+        uint32_t cmd_ptr;
+        uint16_t gains[4];
+        int16_t coeffs[4];
+        uint32_t sbuf_ptr;
+        int16_t buf[3][SUBFRAME_SIZE + 4];
+        int16_t filtered[3][SUBFRAME_SIZE];
+        const int16_t *ch_in[3];
+        int16_t last[4] = { 0, 0, 0, 0 };
+        bool use_fir;
+
+        if ((mask_14 & (1u << ci)) == 0)
+            continue;
+
+        cmd_ptr = ptr_10 + ci * MIXCMD_SIZE;
+        dram_load_u16(hle, gains, cmd_ptr + MIXCMD_GAINS, 4);
+        dram_load_u16(hle, (uint16_t*)coeffs, cmd_ptr + MIXCMD_COEFFS, 4);
+        sbuf_ptr = *dram_u32(hle, cmd_ptr + MIXCMD_BUF);
+
+        for (ch = 0; ch < 3; ++ch) {
+            if (ptr_24 != 0)
+                dram_load_u16(hle, (uint16_t*)buf[ch],
+                              ptr_24 + 0x20 + ci * 0x18 + ch * 8, 4);
+            else
+                memset(buf[ch], 0, 4 * sizeof(int16_t));
+
+            dram_load_u16(hle, (uint16_t*)(buf[ch] + 4),
+                          sbuf_ptr + ch * (2 * SUBFRAME_SIZE), SUBFRAME_SIZE);
+        }
+
+        use_fir = (coeffs[0] | coeffs[1] | coeffs[2] | coeffs[3]) != 0;
+        if (use_fir) {
+            for (ch = 0; ch < 3; ++ch) {
+                for (i = 0; i < SUBFRAME_SIZE; ++i) {
+                    int32_t p0 = vmulf(buf[ch][i + 1], coeffs[0]);
+                    int32_t p1 = vmulf(buf[ch][i + 2], coeffs[1]);
+                    int32_t p2 = vmulf(buf[ch][i + 3], coeffs[2]);
+                    int32_t p3 = vmulf(buf[ch][i + 4], coeffs[3]);
+                    filtered[ch][i] = clamp_s16(p0 + p1 + p2 + p3);
+                }
+                ch_in[ch] = filtered[ch];
+            }
+        } else {
+            for (ch = 0; ch < 3; ++ch)
+                ch_in[ch] = buf[ch] + 4;
+        }
+
+        for (i = 0; i < SUBFRAME_SIZE; ++i) {
+            int16_t sl = ch_in[0][i];
+            int16_t sr = ch_in[1][i];
+            int16_t sc = ch_in[2][i];
+
+            int64_t acc_e50 = (int64_t)sl * gains[3]
+                            + (int64_t)sr * gains[3]
+                            + (int64_t)sc * gains[3];
+
+            int16_t vl = clamp_s16((int32_t)(((int64_t)sl * gains[0]) >> 16));
+            int16_t vr = clamp_s16((int32_t)(((int64_t)sr * gains[1]) >> 16));
+            int16_t vc = clamp_s16((int32_t)(((int64_t)sc * gains[2]) >> 16));
+            int16_t ve = clamp_s16((int32_t)(acc_e50 >> 16));
+
+            musyx->left[i]  = clamp_s16(musyx->left[i]  + vl);
+            musyx->right[i] = clamp_s16(musyx->right[i] + vr);
+            musyx->cc0[i]   = clamp_s16(musyx->cc0[i]   + vc);
+            musyx->e50[i]   = clamp_s16(musyx->e50[i]   + ve);
+
+            last[0] = vl;
+            last[1] = vr;
+            last[2] = vc;
+            last[3] = ve;
+        }
+
+        if (ptr_24 != 0) {
+            dram_store_u16(hle, (uint16_t*)last, ptr_24 + ci * 8, 4);
+            for (ch = 0; ch < 3; ++ch)
+                dram_store_u16(hle, (uint16_t*)(buf[ch] + SUBFRAME_SIZE),
+                               ptr_24 + 0x20 + ci * 0x18 + ch * 8, 4);
+        }
     }
 }
 
