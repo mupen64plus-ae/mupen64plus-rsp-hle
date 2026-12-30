@@ -31,9 +31,11 @@ struct hle_t;
 typedef void(*ucode_func_t)(struct hle_t* hle);
 
 struct ucode_info_t {
+    uint32_t     uc_type;
     uint32_t     uc_start;
     uint32_t     uc_dstart;
-    uint16_t     uc_dsize;
+    uint32_t     uc_dsize;
+    uint32_t     uc_sum;
     ucode_func_t uc_pfunc;
 };
 
