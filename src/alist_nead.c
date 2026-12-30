@@ -344,14 +344,15 @@ static void FILTER(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint32_t address = (w2 & 0xffffff);
 
     if (flags > 1) {
-        hle->alist_nead.filter_count          = w1;
-        hle->alist_nead.filter_lut_address[0] = address; /* t6 */
+        hle->alist_nead.filter_count = w1;
+        if ((address & 1) == 0 && address <= 0x800000 - 16)
+            dram_load_u16(hle, (uint16_t*)hle->alist_nead.filter_lut, address, 8);
     }
     else {
         uint16_t dmem = w1;
 
-        hle->alist_nead.filter_lut_address[1] = address + 0x10; /* t5 */
-        alist_filter(hle, dmem, hle->alist_nead.filter_count, address, hle->alist_nead.filter_lut_address);
+        alist_filter(hle, flags == A_INIT, dmem, hle->alist_nead.filter_count,
+                     address, hle->alist_nead.filter_lut);
     }
 }
 

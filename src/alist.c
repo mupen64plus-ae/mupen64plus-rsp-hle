@@ -1653,147 +1653,72 @@ void alist_adpcm(
 }
 
 
-static void alist_filter_scalar(
-        struct hle_t* hle,
-        uint16_t dmem,
-        uint16_t count,
-        uint32_t address,
-        const int16_t* lutt6)
-{
-    int x;
-    int16_t outbuff[0x3c0];
-    int16_t *outp = outbuff;
-
-    int16_t* in1 = (int16_t*)(hle->dram + address);
-    int16_t* in2 = (int16_t*)(hle->alist_buffer + dmem);
-
-    for (x = 0; x < count; x += 16) {
-        int32_t v[8];
-
-        v[1] =  in1[0] * lutt6[6];
-        v[1] += in1[3] * lutt6[7];
-        v[1] += in1[2] * lutt6[4];
-        v[1] += in1[5] * lutt6[5];
-        v[1] += in1[4] * lutt6[2];
-        v[1] += in1[7] * lutt6[3];
-        v[1] += in1[6] * lutt6[0];
-        v[1] += in2[1] * lutt6[1]; /* 1 */
-
-        v[0] =  in1[3] * lutt6[6];
-        v[0] += in1[2] * lutt6[7];
-        v[0] += in1[5] * lutt6[4];
-        v[0] += in1[4] * lutt6[5];
-        v[0] += in1[7] * lutt6[2];
-        v[0] += in1[6] * lutt6[3];
-        v[0] += in2[1] * lutt6[0];
-        v[0] += in2[0] * lutt6[1];
-
-        v[3] =  in1[2] * lutt6[6];
-        v[3] += in1[5] * lutt6[7];
-        v[3] += in1[4] * lutt6[4];
-        v[3] += in1[7] * lutt6[5];
-        v[3] += in1[6] * lutt6[2];
-        v[3] += in2[1] * lutt6[3];
-        v[3] += in2[0] * lutt6[0];
-        v[3] += in2[3] * lutt6[1];
-
-        v[2] =  in1[5] * lutt6[6];
-        v[2] += in1[4] * lutt6[7];
-        v[2] += in1[7] * lutt6[4];
-        v[2] += in1[6] * lutt6[5];
-        v[2] += in2[1] * lutt6[2];
-        v[2] += in2[0] * lutt6[3];
-        v[2] += in2[3] * lutt6[0];
-        v[2] += in2[2] * lutt6[1];
-
-        v[5] =  in1[4] * lutt6[6];
-        v[5] += in1[7] * lutt6[7];
-        v[5] += in1[6] * lutt6[4];
-        v[5] += in2[1] * lutt6[5];
-        v[5] += in2[0] * lutt6[2];
-        v[5] += in2[3] * lutt6[3];
-        v[5] += in2[2] * lutt6[0];
-        v[5] += in2[5] * lutt6[1];
-
-        v[4] =  in1[7] * lutt6[6];
-        v[4] += in1[6] * lutt6[7];
-        v[4] += in2[1] * lutt6[4];
-        v[4] += in2[0] * lutt6[5];
-        v[4] += in2[3] * lutt6[2];
-        v[4] += in2[2] * lutt6[3];
-        v[4] += in2[5] * lutt6[0];
-        v[4] += in2[4] * lutt6[1];
-
-        v[7] =  in1[6] * lutt6[6];
-        v[7] += in2[1] * lutt6[7];
-        v[7] += in2[0] * lutt6[4];
-        v[7] += in2[3] * lutt6[5];
-        v[7] += in2[2] * lutt6[2];
-        v[7] += in2[5] * lutt6[3];
-        v[7] += in2[4] * lutt6[0];
-        v[7] += in2[7] * lutt6[1];
-
-        v[6] =  in2[1] * lutt6[6];
-        v[6] += in2[0] * lutt6[7];
-        v[6] += in2[3] * lutt6[4];
-        v[6] += in2[2] * lutt6[5];
-        v[6] += in2[5] * lutt6[2];
-        v[6] += in2[4] * lutt6[3];
-        v[6] += in2[7] * lutt6[0];
-        v[6] += in2[6] * lutt6[1];
-
-        outp[1] = ((v[1] + 0x4000) >> 15);
-        outp[0] = ((v[0] + 0x4000) >> 15);
-        outp[3] = ((v[3] + 0x4000) >> 15);
-        outp[2] = ((v[2] + 0x4000) >> 15);
-        outp[5] = ((v[5] + 0x4000) >> 15);
-        outp[4] = ((v[4] + 0x4000) >> 15);
-        outp[7] = ((v[7] + 0x4000) >> 15);
-        outp[6] = ((v[6] + 0x4000) >> 15);
-        in1 = in2;
-        in2 += 8;
-        outp += 8;
-    }
-
-    memcpy(hle->dram + address, in2 - 8, 16);
-    memcpy(hle->alist_buffer + dmem, outbuff, count);
-}
-
 void alist_filter(
         struct hle_t* hle,
+        bool init,
         uint16_t dmem,
         uint16_t count,
         uint32_t address,
-        const uint32_t* lut_address)
+        int16_t* filter_lut)
 {
-    int16_t* const lutt6 = (int16_t*)(hle->dram + lut_address[0]);
-    int16_t* const lutt5 = (int16_t*)(hle->dram + lut_address[1]);
+    int16_t prev[8];
+    int16_t prev_taps[8];
+    uint32_t rem;
+    uint32_t off = dmem & 0xffe;
+    unsigned x;
 
-#ifdef M64P_RSP_HLE_NEON
-    {
-        int16x8_t vavg = vhaddq_s16(vld1q_s16(lutt5), vld1q_s16(lutt6));
-        vst1q_s16(lutt5, vavg);
-        vst1q_s16(lutt6, vavg);
+    address &= 0xffffff;
+    if ((address & 1) != 0 || address > 0x800000 - 32)
+        return;
+
+    /* Per oot_aspMain 0x1cb0..0x1e28:
+     * - On A_INIT (flags == 1), prev samples and prev taps are zeroed (no DRAM read).
+     * - On A_CONTINUE (flags == 0), 32 bytes (prev samples + prev taps) are read from address.
+     * - Blended taps use round-half-up (lut + prev_taps + 1) >> 1, updating the internal
+     *   DMEM copy (filter_lut) and writing state back to address; source LUT in DRAM is NEVER modified. */
+    if (init) {
+        memset(prev, 0, sizeof(prev));
+        memset(prev_taps, 0, sizeof(prev_taps));
+    } else {
+        dram_load_u16(hle, (uint16_t*)prev, address, 8);
+        dram_load_u16(hle, (uint16_t*)prev_taps, address + 0x10, 8);
     }
 
-    if (count > 0 && (count & 15) == 0) {
-        const int16_t c0 = lutt6[6], c1 = lutt6[7], c2 = lutt6[4], c3 = lutt6[5];
-        const int16_t c4 = lutt6[2], c5 = lutt6[3], c6 = lutt6[0], c7 = lutt6[1];
-        int16_t* in2 = (int16_t*)(hle->alist_buffer + dmem);
-        int16x8_t last_raw = vld1q_s16((const int16_t*)(hle->dram + address));
-        int16x8_t prev = vrev32q_s16(last_raw);
-        int x;
+    for (x = 0; x < 8; ++x)
+        filter_lut[x] = clamp_s16(((int32_t)filter_lut[x] + (int32_t)prev_taps[x] + 1) >> 1);
 
-        for (x = 0; x < count; x += 16) {
+    if (count == 0) {
+        dram_store_u16(hle, (uint16_t*)prev, address, 8);
+        dram_store_u16(hle, (uint16_t*)filter_lut, address + 0x10, 8);
+        return;
+    }
+
+    rem = align(count, 16);
+    if (rem > 0x1000)
+        rem = 0x1000;
+
+#ifdef M64P_RSP_HLE_NEON
+    if ((off & 3) == 0 && off + rem <= 0x1000) {
+        const int16_t c0 = filter_lut[7], c1 = filter_lut[6], c2 = filter_lut[5], c3 = filter_lut[4];
+        const int16_t c4 = filter_lut[3], c5 = filter_lut[2], c6 = filter_lut[1], c7 = filter_lut[0];
+        int16_t* in2 = (int16_t*)(hle->alist_buffer + off);
+        int16x8_t vprev = vld1q_s16(prev);
+        uint32_t b;
+
+        for (b = 0; b < rem; b += 16) {
             int16x8_t raw_curr = vld1q_s16(in2);
+#ifdef M64P_BIG_ENDIAN
+            int16x8_t curr = raw_curr;
+#else
             int16x8_t curr = vrev32q_s16(raw_curr);
-            int16x8_t w0 = vextq_s16(prev, curr, 1);
-            int16x8_t w1 = vextq_s16(prev, curr, 2);
-            int16x8_t w2 = vextq_s16(prev, curr, 3);
-            int16x8_t w3 = vextq_s16(prev, curr, 4);
-            int16x8_t w4 = vextq_s16(prev, curr, 5);
-            int16x8_t w5 = vextq_s16(prev, curr, 6);
-            int16x8_t w6 = vextq_s16(prev, curr, 7);
+#endif
+            int16x8_t w0 = vextq_s16(vprev, curr, 1);
+            int16x8_t w1 = vextq_s16(vprev, curr, 2);
+            int16x8_t w2 = vextq_s16(vprev, curr, 3);
+            int16x8_t w3 = vextq_s16(vprev, curr, 4);
+            int16x8_t w4 = vextq_s16(vprev, curr, 5);
+            int16x8_t w5 = vextq_s16(vprev, curr, 6);
+            int16x8_t w6 = vextq_s16(vprev, curr, 7);
 
             int32x4_t acc_lo = vmull_n_s16(vget_low_s16(w0), c0);
             int32x4_t acc_hi = vmull_n_s16(vget_high_s16(w0), c0);
@@ -1813,30 +1738,62 @@ void alist_filter(
             acc_hi = vmlal_n_s16(acc_hi, vget_high_s16(curr), c7);
 
             {
-                int16x8_t out = vcombine_s16(vrshrn_n_s32(acc_lo, 15),
-                                             vrshrn_n_s32(acc_hi, 15));
+                int16x8_t out = vcombine_s16(vqrshrn_n_s32(acc_lo, 15),
+                                             vqrshrn_n_s32(acc_hi, 15));
+#ifdef M64P_BIG_ENDIAN
+                vst1q_s16(in2, out);
+#else
                 vst1q_s16(in2, vrev32q_s16(out));
+#endif
             }
 
-            prev = curr;
-            last_raw = raw_curr;
+            vprev = curr;
             in2 += 8;
         }
 
-        vst1q_s16((int16_t*)(hle->dram + address), last_raw);
+        vst1q_s16(prev, vprev);
+        dram_store_u16(hle, (uint16_t*)prev, address, 8);
+        dram_store_u16(hle, (uint16_t*)filter_lut, address + 0x10, 8);
         return;
-    }
-#else
-    {
-        int x;
-        for (x = 0; x < 8; ++x) {
-            int32_t v = (lutt5[x] + lutt6[x]) >> 1;
-            lutt5[x] = lutt6[x] = v;
-        }
     }
 #endif
 
-    alist_filter_scalar(hle, dmem, count, address, lutt6);
+    {
+        uint32_t b;
+        for (b = 0; b < rem; b += 16) {
+            int16_t win[16];
+            int16_t out[8];
+            unsigned i;
+
+            memcpy(win, prev, sizeof(prev));
+            for (i = 0; i < 8; ++i)
+                win[8 + i] = *alist_s16(hle, (uint16_t)((off + i * 2) & 0xfff));
+
+            for (i = 0; i < 8; ++i) {
+                int64_t sum = (int64_t)win[i + 1] * filter_lut[7]
+                            + (int64_t)win[i + 2] * filter_lut[6]
+                            + (int64_t)win[i + 3] * filter_lut[5]
+                            + (int64_t)win[i + 4] * filter_lut[4]
+                            + (int64_t)win[i + 5] * filter_lut[3]
+                            + (int64_t)win[i + 6] * filter_lut[2]
+                            + (int64_t)win[i + 7] * filter_lut[1]
+                            + (int64_t)win[i + 8] * filter_lut[0];
+                int64_t scaled = (sum + 0x4000) >> 15;
+                if (scaled > 32767) scaled = 32767;
+                else if (scaled < -32768) scaled = -32768;
+                out[i] = (int16_t)scaled;
+            }
+
+            for (i = 0; i < 8; ++i)
+                *alist_s16(hle, (uint16_t)((off + i * 2) & 0xfff)) = out[i];
+
+            memcpy(prev, win + 8, sizeof(prev));
+            off = (off + 16) & 0xfff;
+        }
+    }
+
+    dram_store_u16(hle, (uint16_t*)prev, address, 8);
+    dram_store_u16(hle, (uint16_t*)filter_lut, address + 0x10, 8);
 }
 
 void alist_polef(
