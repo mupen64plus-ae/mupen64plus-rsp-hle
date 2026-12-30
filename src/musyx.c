@@ -153,8 +153,8 @@ static void mix_substudios_v2(struct hle_t* hle, musyx_t *musyx,
 static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
                             uint32_t voice_ptr, uint32_t last_sample_ptr);
 
-static void dma_cat8(struct hle_t* hle, uint8_t *dst, uint32_t catsrc_ptr);
-static void dma_cat16(struct hle_t* hle, uint16_t *dst, uint32_t catsrc_ptr);
+static void dma_cat8(struct hle_t* hle, uint8_t *dst, size_t dst_cap, uint32_t catsrc_ptr);
+static void dma_cat16(struct hle_t* hle, uint16_t *dst, size_t dst_cap, uint32_t catsrc_ptr);
 
 static void load_samples_PCM16(struct hle_t* hle, uint32_t voice_ptr, int16_t *samples,
                                unsigned *segbase, unsigned *offset);
@@ -162,7 +162,7 @@ static void load_samples_ADPCM(struct hle_t* hle, uint32_t voice_ptr, int16_t *s
                                unsigned *segbase, unsigned *offset);
 
 static void adpcm_decode_frames(struct hle_t* hle,
-                                int16_t *dst, const uint8_t *src,
+                                int16_t *dst, const uint8_t *src, size_t src_cap,
                                 const int16_t *table, uint8_t count,
                                 uint8_t skip_samples);
 
@@ -220,6 +220,11 @@ void musyx_v1_task(struct hle_t* hle)
                       "musyx_v1_task: *data=%x, #SF=%d",
                       sfd_ptr,
                       sfd_count);
+
+    if (sfd_count == 0) {
+        rsp_break(hle, SP_STATUS_TASKDONE);
+        return;
+    }
 
     state_ptr = *dram_u32(hle, sfd_ptr + SFD_STATE_PTR);
 
@@ -282,6 +287,11 @@ void musyx_v2_task(struct hle_t* hle)
                       "musyx_v2_task: *data=%x, #SF=%d",
                       sfd_ptr,
                       sfd_count);
+
+    if (sfd_count == 0) {
+        rsp_break(hle, SP_STATUS_TASKDONE);
+        return;
+    }
 
     for (;;) {
         /* parse SFD structure */
@@ -560,12 +570,13 @@ static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
         output_ptr = *dram_u32(hle, voice_ptr + VOICE_INTERLEAVED_PTR);
     } else {
         /* otherwise process voices until a non null output_ptr is encountered */
-        for (;;) {
-            /* load voice samples (PCM16 or APDCM) */
+        for (i = 0; i < MAX_VOICES; ++i) {
+            /* load voice samples (PCM16 or ADPCM) */
             int16_t samples[SAMPLE_BUFFER_SIZE];
             unsigned segbase;
             unsigned offset;
 
+            memset(samples, 0, sizeof(samples));
             HleVerboseMessage(hle->user_defined, "Processing Voice #%d", i);
 
             if (*dram_u8(hle, voice_ptr + VOICE_ADPCM_FRAMES) == 0)
@@ -583,7 +594,6 @@ static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
                 break;
 
             /* next voice */
-            ++i;
             voice_ptr += VOICE_SIZE;
         }
     }
@@ -591,7 +601,7 @@ static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
     return output_ptr;
 }
 
-static void dma_cat8(struct hle_t* hle, uint8_t *dst, uint32_t catsrc_ptr)
+static void dma_cat8(struct hle_t* hle, uint8_t *dst, size_t dst_cap, uint32_t catsrc_ptr)
 {
     uint32_t ptr1  = *dram_u32(hle, catsrc_ptr + CATSRC_PTR1);
     uint32_t ptr2  = *dram_u32(hle, catsrc_ptr + CATSRC_PTR2);
@@ -600,6 +610,9 @@ static void dma_cat8(struct hle_t* hle, uint8_t *dst, uint32_t catsrc_ptr)
 
     size_t count1 = size1;
     size_t count2 = size2;
+
+    if (count1 > dst_cap)
+        count1 = dst_cap;
 
     HleVerboseMessage(hle->user_defined,
                       "dma_cat: %08x %08x %04x %04x",
@@ -610,13 +623,16 @@ static void dma_cat8(struct hle_t* hle, uint8_t *dst, uint32_t catsrc_ptr)
 
     dram_load_u8(hle, dst, ptr1, count1);
 
-    if (size2 == 0)
+    if (size2 == 0 || count1 >= dst_cap)
         return;
+
+    if (count2 > dst_cap - count1)
+        count2 = dst_cap - count1;
 
     dram_load_u8(hle, dst + count1, ptr2, count2);
 }
 
-static void dma_cat16(struct hle_t* hle, uint16_t *dst, uint32_t catsrc_ptr)
+static void dma_cat16(struct hle_t* hle, uint16_t *dst, size_t dst_cap, uint32_t catsrc_ptr)
 {
     uint32_t ptr1  = *dram_u32(hle, catsrc_ptr + CATSRC_PTR1);
     uint32_t ptr2  = *dram_u32(hle, catsrc_ptr + CATSRC_PTR2);
@@ -625,6 +641,9 @@ static void dma_cat16(struct hle_t* hle, uint16_t *dst, uint32_t catsrc_ptr)
 
     size_t count1 = size1 >> 1;
     size_t count2 = size2 >> 1;
+
+    if (count1 > dst_cap)
+        count1 = dst_cap;
 
     HleVerboseMessage(hle->user_defined,
                       "dma_cat: %08x %08x %04x %04x",
@@ -635,8 +654,11 @@ static void dma_cat16(struct hle_t* hle, uint16_t *dst, uint32_t catsrc_ptr)
 
     dram_load_u16(hle, dst, ptr1, count1);
 
-    if (size2 == 0)
+    if (size2 == 0 || count1 >= dst_cap)
         return;
+
+    if (count2 > dst_cap - count1)
+        count2 = dst_cap - count1;
 
     dram_load_u16(hle, dst + count1, ptr2, count2);
 }
@@ -650,24 +672,26 @@ static void load_samples_PCM16(struct hle_t* hle, uint32_t voice_ptr, int16_t *s
     uint16_t u16_42 = *dram_u16(hle, voice_ptr + VOICE_U16_42);
 
     unsigned count = align(u16_40 + u8_3e, 4);
+    if (count > SAMPLE_BUFFER_SIZE)
+        count = SAMPLE_BUFFER_SIZE;
 
     HleVerboseMessage(hle->user_defined, "Format: PCM16");
 
     *segbase = SAMPLE_BUFFER_SIZE - count;
     *offset  = u8_3e;
 
-    dma_cat16(hle, (uint16_t *)samples + *segbase, voice_ptr + VOICE_CATSRC_0);
+    dma_cat16(hle, (uint16_t *)samples + *segbase, count, voice_ptr + VOICE_CATSRC_0);
 
-    if (u16_42 != 0)
-        dma_cat16(hle, (uint16_t *)samples, voice_ptr + VOICE_CATSRC_1);
+    if (u16_42 != 0 && *segbase > 0)
+        dma_cat16(hle, (uint16_t *)samples, *segbase, voice_ptr + VOICE_CATSRC_1);
 }
 
 static void load_samples_ADPCM(struct hle_t* hle, uint32_t voice_ptr, int16_t *samples,
                                unsigned *segbase, unsigned *offset)
 {
-    /* decompressed samples cannot exceed 0x400 bytes;
-     * ADPCM has a compression ratio of 5/16 */
-    uint8_t buffer[SAMPLE_BUFFER_SIZE * 2 * 5 / 16];
+    /* Up to 16 frames starting on an odd frame spans 9 x 40-byte pairs (360 bytes);
+     * size buffer to 512 bytes for safe headroom. */
+    uint8_t buffer[512];
     int16_t adpcm_table[128];
 
     uint8_t u8_3c = *dram_u8(hle, voice_ptr + VOICE_ADPCM_FRAMES    );
@@ -682,26 +706,36 @@ static void load_samples_ADPCM(struct hle_t* hle, uint32_t voice_ptr, int16_t *s
     HleVerboseMessage(hle->user_defined, "Loading ADPCM table: %08x", adpcm_table_ptr);
     dram_load_u16(hle, (uint16_t *)adpcm_table, adpcm_table_ptr, 128);
 
+    if (u8_3c > (SAMPLE_BUFFER_SIZE >> 5))
+        u8_3c = SAMPLE_BUFFER_SIZE >> 5;
     count = u8_3c << 5;
 
     *segbase = SAMPLE_BUFFER_SIZE - count;
     *offset  = u8_3e & 0x1f;
 
-    dma_cat8(hle, buffer, voice_ptr + VOICE_CATSRC_0);
-    adpcm_decode_frames(hle, samples + *segbase, buffer, adpcm_table, u8_3c, u8_3e);
+    memset(buffer, 0, sizeof(buffer));
+    dma_cat8(hle, buffer, sizeof(buffer), voice_ptr + VOICE_CATSRC_0);
+    adpcm_decode_frames(hle, samples + *segbase, buffer, sizeof(buffer), adpcm_table, u8_3c, u8_3e);
 
     if (u8_3d != 0) {
-        dma_cat8(hle, buffer, voice_ptr + VOICE_CATSRC_1);
-        adpcm_decode_frames(hle, samples, buffer, adpcm_table, u8_3d, u8_3f);
+        uint8_t max_d = (uint8_t)(*segbase >> 5);
+        if (u8_3d > max_d)
+            u8_3d = max_d;
+        if (u8_3d != 0) {
+            memset(buffer, 0, sizeof(buffer));
+            dma_cat8(hle, buffer, sizeof(buffer), voice_ptr + VOICE_CATSRC_1);
+            adpcm_decode_frames(hle, samples, buffer, sizeof(buffer), adpcm_table, u8_3d, u8_3f);
+        }
     }
 }
 
 static void adpcm_decode_frames(struct hle_t* hle,
-                                int16_t *dst, const uint8_t *src,
+                                int16_t *dst, const uint8_t *src, size_t src_cap,
                                 const int16_t *table, uint8_t count,
                                 uint8_t skip_samples)
 {
     int16_t frame[32];
+    const uint8_t *const src_end = src + src_cap;
     const uint8_t *nibbles = src + 8;
     unsigned i;
     bool jump_gap = false;
@@ -717,10 +751,19 @@ static void adpcm_decode_frames(struct hle_t* hle,
     }
 
     for (i = 0; i < count; ++i) {
-        uint8_t c2 = nibbles[0];
+        uint8_t c2;
+        const int16_t *book;
+        unsigned int rshift;
 
-        const int16_t *book = (c2 & 0xf0) + table;
-        unsigned int rshift = (c2 & 0x0f);
+        if (src + 4 > src_end || nibbles + 16 > src_end) {
+            memset(dst, 0, 32 * sizeof(dst[0]));
+            dst += 32;
+            continue;
+        }
+
+        c2 = nibbles[0];
+        book = (c2 & 0x70) + table;
+        rshift = (c2 & 0x0f);
 
         adpcm_predict_frame(frame, src, nibbles, rshift);
 
@@ -774,11 +817,11 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
 
     const uint16_t u16_4e = *dram_u16(hle, voice_ptr + VOICE_U16_4E);
 
-    /* init values and pointers */
-    const int16_t       *sample         = samples + segbase + offset + u16_4e;
-    const int16_t *const sample_end     = samples + segbase + end_point;
-    const int16_t *const sample_restart = samples + (restart_point & 0x7fff) +
-                                          (((restart_point & 0x8000) != 0) ? 0x000 : segbase);
+    /* init values and indices */
+    int32_t       sample_idx     = (int32_t)(segbase + offset + u16_4e);
+    const int32_t sample_end     = (int32_t)(segbase + end_point);
+    const int32_t sample_restart = (int32_t)((restart_point & 0x7fff) +
+                                   (((restart_point & 0x8000) != 0) ? 0x000 : segbase));
 
 
     uint32_t pitch_accu = pitch_q16;
@@ -814,20 +857,28 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
     for (i = 0; i < SUBFRAME_SIZE; ++i) {
         /* update sample and lut pointers and then pitch_accu */
         const int16_t *lut = (RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8));
-        int dist;
-        int16_t v;
+        int32_t dist;
+        int16_t v = 0;
 
-        sample += (pitch_accu >> 16);
+        sample_idx += (int32_t)(pitch_accu >> 16);
         pitch_accu &= 0xffff;
         pitch_accu += pitch_step;
 
         /* handle end/restart points */
-        dist = sample - sample_end;
+        dist = sample_idx - sample_end;
         if (dist >= 0)
-            sample = sample_restart + dist;
+            sample_idx = sample_restart + dist;
 
-        /* apply resample filter */
-        v = clamp_s16(dot4(sample, lut));
+        /* apply resample filter (bounds-checked against SAMPLE_BUFFER_SIZE) */
+        if (sample_idx >= 0 && sample_idx + 4 <= SAMPLE_BUFFER_SIZE) {
+            v = clamp_s16(dot4(samples + sample_idx, lut));
+        } else if (sample_idx >= 0 && sample_idx < SAMPLE_BUFFER_SIZE) {
+            int16_t tail[4] = { 0, 0, 0, 0 };
+            int32_t t;
+            for (t = 0; t < 4 && sample_idx + t < SAMPLE_BUFFER_SIZE; ++t)
+                tail[t] = samples[sample_idx + t];
+            v = clamp_s16(dot4(tail, lut));
+        }
 
         for (k = 0; k < 4; ++k) {
             /* envmix */
@@ -882,7 +933,12 @@ static void sfx_stage(struct hle_t* hle, mix_sfx_with_main_subframes_t mix_sfx_w
     cbuffer_ptr    = *dram_u32(hle, sfx_ptr + SFX_CBUFFER_PTR);
     cbuffer_length = *dram_u32(hle, sfx_ptr + SFX_CBUFFER_LENGTH);
 
+    if (cbuffer_length < SUBFRAME_SIZE)
+        return;
+
     tap_count      = *dram_u16(hle, sfx_ptr + SFX_TAP_COUNT);
+    if (tap_count > 8)
+        tap_count = 8;
 
     dram_load_u32(hle, tap_delays, sfx_ptr + SFX_TAP_DELAYS, 8);
     dram_load_u16(hle, (uint16_t *)tap_gains,  sfx_ptr + SFX_TAP_GAINS,  8);
