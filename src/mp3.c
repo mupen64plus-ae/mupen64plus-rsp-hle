@@ -203,7 +203,7 @@ static void MP3AB0(int32_t* v)
     }
 }
 
-void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address)
+void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address, uint32_t state_address)
 {
     uint32_t inPtr, outPtr;
     uint32_t t6;/* = 0x08A0; - I think these are temporary storage buffers */
@@ -215,6 +215,9 @@ void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address)
     uint32_t writePtr; /* s6 */
     uint32_t tmp;
     int cnt, cnt2;
+
+    if (state_address != 0)
+        dram_load_u16(hle, (uint16_t *)(hle->mp3_buffer + 0x8A0), state_address, 0x440 / 2);
 
     /* I think these are temporary storage buffers */
     t6 = 0x08A0;
@@ -251,6 +254,9 @@ void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address)
         writePtr += 0x180;
         readPtr  += 0x180;
     }
+
+    if (state_address != 0)
+        dram_store_u16(hle, (uint16_t *)(hle->mp3_buffer + 0x8A0), state_address, 0x440 / 2);
 }
 
 static void InnerLoop(struct hle_t* hle,

@@ -74,6 +74,9 @@ struct alist_audio_t {
     /* ADPCM loop point address */
     uint32_t loop;
 
+    /* CBFD MP3 synthesis filterbank state address (0x440 bytes) */
+    uint32_t mp3_state;
+
     /* storage for ADPCM table and polef coefficients */
     int16_t table[16 * 8];
 };
@@ -96,6 +99,9 @@ struct alist_naudio_t {
 
     /* ADPCM loop point address */
     uint32_t loop;
+
+    /* CBFD MP3 synthesis filterbank state address (0x440 bytes) */
+    uint32_t mp3_state;
 
     /* storage for ADPCM table and polef coefficients */
     int16_t table[16 * 8];
@@ -145,7 +151,7 @@ void alist_process_nead_mats(struct hle_t* hle);
 void alist_process_nead_efz (struct hle_t* hle);
 
 /* mp3 ucode */
-void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address);
+void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address, uint32_t state_address);
 
 
 /* musyx ucodes */
