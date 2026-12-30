@@ -402,9 +402,9 @@ static void update_base_vol(struct hle_t* hle, int32_t *base_vol,
         }
     }
 
-    /* apply 3% decay */
+    /* apply 3% decay (64-bit product matches RSP vmudl+vmadm precision) */
     for (k = 0; k < 4; ++k)
-        base_vol[k] = (base_vol[k] * 0x0000f850) >> 16;
+        base_vol[k] = (int32_t)(((int64_t)base_vol[k] * 0x0000f850LL) >> 16);
 
     HleVerboseMessage(hle->user_defined,
                       "AFTER: base_vol = %08x %08x %08x %08x",
