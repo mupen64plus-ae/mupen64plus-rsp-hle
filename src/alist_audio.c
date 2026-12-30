@@ -212,10 +212,13 @@ static void DMEMMOVE(struct hle_t* hle, uint32_t w1, uint32_t w2)
 
 static void LOADADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
-    uint16_t count   = w1;
+    uint32_t count   = align(w1 & 0xffff, 8);
     uint32_t address = get_address(hle, w2);
 
-    dram_load_u16(hle, (uint16_t*)hle->alist_audio.table, address, align(count, 8) >> 1);
+    if (count > sizeof(hle->alist_audio.table))
+        count = sizeof(hle->alist_audio.table);
+
+    dram_load_u16(hle, (uint16_t*)hle->alist_audio.table, address, count >> 1);
 }
 
 static void INTERLEAVE(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
