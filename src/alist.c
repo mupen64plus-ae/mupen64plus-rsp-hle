@@ -71,23 +71,59 @@ static void alist_envmix_mix(size_t n, int16_t** dst, const int16_t* gains, int1
         sample_mix(dst[i], src, gains[i]);
 }
 
-static int16_t ramp_step(struct ramp_t* ramp)
+static inline int16_t buf_read_s16(const uint8_t* p)
 {
-    bool target_reached;
+    int16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 
-    ramp->value += ramp->step;
+static inline int32_t buf_read_s32(const uint8_t* p)
+{
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 
-    target_reached = (ramp->step <= 0)
-        ? (ramp->value <= ramp->target)
-        : (ramp->value >= ramp->target);
+static inline void buf_write_s16(uint8_t* p, int16_t v)
+{
+    memcpy(p, &v, sizeof(v));
+}
 
-    if (target_reached)
+static inline void buf_write_s32(uint8_t* p, int32_t v)
+{
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline int64_t clamp_q16(int64_t v)
+{
+    const int64_t lo = -((int64_t)32768 * 65536);
+    const int64_t hi = ((int64_t)32767 * 65536) + 65535;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static int16_t ramp_step(struct ramp_t* ramp, unsigned shift)
+{
+    if (ramp->step != 0)
     {
-        ramp->value = ramp->target;
-        ramp->step  = 0;
+        bool target_reached;
+
+        ramp->value += ramp->step;
+
+        target_reached = (ramp->step < 0)
+            ? (ramp->value <= ramp->target)
+            : (ramp->value >= ramp->target);
+
+        if (target_reached)
+        {
+            ramp->value = ramp->target;
+            ramp->step  = 0;
+        }
     }
 
-    return (int16_t)(ramp->value >> 16);
+    return (int16_t)(ramp->value >> shift);
 }
 
 #ifdef M64P_RSP_HLE_NEON
@@ -151,6 +187,7 @@ static inline void envmix_block8_ramp_neon(const int16_t* in,
                                            bool aux,
                                            int16_t dry, int16_t wet,
                                            struct ramp_t* ramps,
+                                           unsigned ramp_shift,
                                            int16_t mask_l, int16_t mask_r)
 {
     int16_t l_vols[8];
@@ -159,8 +196,8 @@ static inline void envmix_block8_ramp_neon(const int16_t* in,
     int16x8_t vl_vol, vr_vol, vin, vin_l, vin_r, g0, g1;
 
     for (x = 0; x < 8; ++x) {
-        l_vols[x ^ S] = ramp_step(&ramps[0]);
-        r_vols[x ^ S] = ramp_step(&ramps[1]);
+        l_vols[x ^ S] = ramp_step(&ramps[0], ramp_shift);
+        r_vols[x ^ S] = ramp_step(&ramps[1], ramp_shift);
     }
 
     vl_vol = vld1q_s16(l_vols);
@@ -556,127 +593,188 @@ void alist_envmix_exp(
         uint32_t address)
 {
     size_t n = (aux) ? 4 : 2;
-
-    const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
+    uint32_t in_off = dmemi   & 0xffe;
+    uint32_t dl_off = dmem_dl & 0xffe;
+    uint32_t dr_off = dmem_dr & 0xffe;
+    uint32_t wl_off = dmem_wl & 0xffe;
+    uint32_t wr_off = dmem_wr & 0xffe;
+    uint32_t block_bytes = align(count, 16);
+    bool fast_dmem;
 
     struct ramp_t ramps[2];
-    int32_t exp_seq[2];
+    int64_t exp_seq[2];
     int32_t exp_rates[2];
 
     uint32_t ptr = 0;
-    int x, y;
-    short save_buffer[40];
+    int x;
+    uint32_t y;
+    uint8_t save_buffer[80];
 
-    memcpy((uint8_t *)save_buffer, (hle->dram + address), sizeof(save_buffer));
+    address &= 0xffffff;
+    if (address > 0x800000 - sizeof(save_buffer))
+        return;
+
+    memcpy(save_buffer, hle->dram + address, sizeof(save_buffer));
     if (init) {
-        ramps[0].value  = (vol[0] << 16);
-        ramps[1].value  = (vol[1] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].target = (target[1] << 16);
+        ramps[0].value  = (int64_t)vol[0] * 65536;
+        ramps[1].value  = (int64_t)vol[1] * 65536;
+        ramps[0].target = (int64_t)target[0] * 65536;
+        ramps[1].target = (int64_t)target[1] * 65536;
         exp_rates[0]    = rate[0];
         exp_rates[1]    = rate[1];
-        exp_seq[0]      = (vol[0] * rate[0]);
-        exp_seq[1]      = (vol[1] * rate[1]);
+        /* Hardware multiplies by rate once on block 0 (sm64_aspMain 0x1c08..0x1c34) */
+        exp_seq[0]      = ramps[0].value;
+        exp_seq[1]      = ramps[1].value;
     } else {
-        wet             = *(int16_t *)(save_buffer +  0); /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2); /* 2-3 */
-        ramps[0].target = *(int32_t *)(save_buffer +  4); /* 4-5 */
-        ramps[1].target = *(int32_t *)(save_buffer +  6); /* 6-7 */
-        exp_rates[0]    = *(int32_t *)(save_buffer +  8); /* 8-9 (save_buffer is a 16bit pointer) */
-        exp_rates[1]    = *(int32_t *)(save_buffer + 10); /* 10-11 */
-        exp_seq[0]      = *(int32_t *)(save_buffer + 12); /* 12-13 */
-        exp_seq[1]      = *(int32_t *)(save_buffer + 14); /* 14-15 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16); /* 12-13 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18); /* 14-15 */
+        wet             = buf_read_s16(save_buffer +  0);
+        dry             = buf_read_s16(save_buffer +  4);
+        ramps[0].target = buf_read_s32(save_buffer +  8);
+        ramps[1].target = buf_read_s32(save_buffer + 12);
+        exp_rates[0]    = buf_read_s32(save_buffer + 16);
+        exp_rates[1]    = buf_read_s32(save_buffer + 20);
+        exp_seq[0]      = buf_read_s32(save_buffer + 24);
+        exp_seq[1]      = buf_read_s32(save_buffer + 28);
+        ramps[0].value  = buf_read_s32(save_buffer + 32);
+        ramps[1].value  = buf_read_s32(save_buffer + 36);
     }
 
-    /* init which ensure ramp.step != 0 iff ramp.value == ramp.target */
+    /* init which ensures ramp.step != 0 iff ramp.value != ramp.target */
     ramps[0].step = ramps[0].target - ramps[0].value;
     ramps[1].step = ramps[1].target - ramps[1].value;
 
+    fast_dmem = (in_off & 3) == 0 && (dl_off & 3) == 0 && (dr_off & 3) == 0 &&
+                in_off + block_bytes <= 0x1000 &&
+                dl_off + block_bytes <= 0x1000 &&
+                dr_off + block_bytes <= 0x1000 &&
+                (!aux || ((wl_off & 3) == 0 && (wr_off & 3) == 0 &&
+                          wl_off + block_bytes <= 0x1000 &&
+                          wr_off + block_bytes <= 0x1000));
+
+    if (fast_dmem) {
+        const int16_t* const in = (int16_t*)(hle->alist_buffer + in_off);
+        int16_t* const dl = (int16_t*)(hle->alist_buffer + dl_off);
+        int16_t* const dr = (int16_t*)(hle->alist_buffer + dr_off);
+        int16_t* const wl = (int16_t*)(hle->alist_buffer + wl_off);
+        int16_t* const wr = (int16_t*)(hle->alist_buffer + wr_off);
+
 #ifdef M64P_RSP_HLE_NEON
-    if (envmix_ptrs_safe8(in, dl, dr, wl, wr, aux)) {
+        if (envmix_ptrs_safe8(in, dl, dr, wl, wr, aux)) {
+            for (y = 0; y < count; y += 16) {
+                if (ramps[0].step != 0) {
+                    exp_seq[0] = clamp_q16((exp_seq[0] * (int64_t)exp_rates[0]) >> 16);
+                    ramps[0].step = (exp_seq[0] - ramps[0].value) >> 3;
+                }
+
+                if (ramps[1].step != 0) {
+                    exp_seq[1] = clamp_q16((exp_seq[1] * (int64_t)exp_rates[1]) >> 16);
+                    ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
+                }
+
+                if (ramps[0].step == 0 && ramps[1].step == 0) {
+                    int16_t l_vol = ramp_step(&ramps[0], 16);
+                    int16_t r_vol = ramp_step(&ramps[1], 16);
+                    int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
+                    int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
+                    int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
+                    int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
+
+                    envmix_block8_const_neon(in + ptr, dl + ptr, dr + ptr,
+                                             wl + ptr, wr + ptr, aux,
+                                             g0, g1, g2, g3, 0, 0);
+                } else {
+                    envmix_block8_ramp_neon(in + ptr, dl + ptr, dr + ptr,
+                                            wl + ptr, wr + ptr, aux,
+                                            dry, wet, ramps, 16, 0, 0);
+                }
+                ptr += 8;
+            }
+            goto save_exp;
+        }
+#endif
         for (y = 0; y < count; y += 16) {
             if (ramps[0].step != 0) {
-                exp_seq[0] = ((int64_t)exp_seq[0]*(int64_t)exp_rates[0]) >> 16;
+                exp_seq[0] = clamp_q16((exp_seq[0] * (int64_t)exp_rates[0]) >> 16);
                 ramps[0].step = (exp_seq[0] - ramps[0].value) >> 3;
             }
 
             if (ramps[1].step != 0) {
-                exp_seq[1] = ((int64_t)exp_seq[1]*(int64_t)exp_rates[1]) >> 16;
+                exp_seq[1] = clamp_q16((exp_seq[1] * (int64_t)exp_rates[1]) >> 16);
                 ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
             }
 
-            if (ramps[0].step == 0 && ramps[1].step == 0) {
-                int16_t l_vol = ramp_step(&ramps[0]);
-                int16_t r_vol = ramp_step(&ramps[1]);
-                int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
-                int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
-                int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
-                int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
+            for (x = 0; x < 8; ++x) {
+                int16_t  gains[4];
+                int16_t* buffers[4];
+                int16_t l_vol = ramp_step(&ramps[0], 16);
+                int16_t r_vol = ramp_step(&ramps[1], 16);
 
-                envmix_block8_const_neon(in + ptr, dl + ptr, dr + ptr,
-                                         wl + ptr, wr + ptr, aux,
-                                         g0, g1, g2, g3, 0, 0);
-            } else {
-                envmix_block8_ramp_neon(in + ptr, dl + ptr, dr + ptr,
-                                        wl + ptr, wr + ptr, aux,
-                                        dry, wet, ramps, 0, 0);
+                buffers[0] = dl + (ptr^S);
+                buffers[1] = dr + (ptr^S);
+                buffers[2] = wl + (ptr^S);
+                buffers[3] = wr + (ptr^S);
+
+                gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+                gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+                gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+                gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+
+                alist_envmix_mix(n, buffers, gains, in[ptr^S]);
+                ++ptr;
             }
-            ptr += 8;
         }
-    } else
-#endif
-    for (y = 0; y < count; y += 16) {
+    } else {
+        for (y = 0; y < count; y += 16) {
+            if (ramps[0].step != 0) {
+                exp_seq[0] = clamp_q16((exp_seq[0] * (int64_t)exp_rates[0]) >> 16);
+                ramps[0].step = (exp_seq[0] - ramps[0].value) >> 3;
+            }
 
-        if (ramps[0].step != 0)
-        {
-            exp_seq[0] = ((int64_t)exp_seq[0]*(int64_t)exp_rates[0]) >> 16;
-            ramps[0].step = (exp_seq[0] - ramps[0].value) >> 3;
-        }
+            if (ramps[1].step != 0) {
+                exp_seq[1] = clamp_q16((exp_seq[1] * (int64_t)exp_rates[1]) >> 16);
+                ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
+            }
 
-        if (ramps[1].step != 0)
-        {
-            exp_seq[1] = ((int64_t)exp_seq[1]*(int64_t)exp_rates[1]) >> 16;
-            ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
-        }
+            for (x = 0; x < 8; ++x) {
+                int16_t  gains[4];
+                int16_t* buffers[4];
+                int16_t l_vol = ramp_step(&ramps[0], 16);
+                int16_t r_vol = ramp_step(&ramps[1], 16);
 
-        for (x = 0; x < 8; ++x) {
-            int16_t  gains[4];
-            int16_t* buffers[4];
-            int16_t l_vol = ramp_step(&ramps[0]);
-            int16_t r_vol = ramp_step(&ramps[1]);
+                buffers[0] = alist_s16(hle, (uint16_t)dl_off);
+                buffers[1] = alist_s16(hle, (uint16_t)dr_off);
+                buffers[2] = alist_s16(hle, (uint16_t)wl_off);
+                buffers[3] = alist_s16(hle, (uint16_t)wr_off);
 
-            buffers[0] = dl + (ptr^S);
-            buffers[1] = dr + (ptr^S);
-            buffers[2] = wl + (ptr^S);
-            buffers[3] = wr + (ptr^S);
+                gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+                gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+                gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+                gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
 
-            gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-            gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-            gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-            gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+                alist_envmix_mix(n, buffers, gains, *alist_s16(hle, (uint16_t)in_off));
 
-            alist_envmix_mix(n, buffers, gains, in[ptr^S]);
-            ++ptr;
+                in_off = (in_off + 2) & 0xfff;
+                dl_off = (dl_off + 2) & 0xfff;
+                dr_off = (dr_off + 2) & 0xfff;
+                wl_off = (wl_off + 2) & 0xfff;
+                wr_off = (wr_off + 2) & 0xfff;
+            }
         }
     }
 
-    *(int16_t *)(save_buffer +  0) = wet;               /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;               /* 2-3 */
-    *(int32_t *)(save_buffer +  4) = (int32_t)ramps[0].target;   /* 4-5 */
-    *(int32_t *)(save_buffer +  6) = (int32_t)ramps[1].target;   /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = exp_rates[0];      /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = exp_rates[1];      /* 10-11 */
-    *(int32_t *)(save_buffer + 12) = exp_seq[0];        /* 12-13 */
-    *(int32_t *)(save_buffer + 14) = exp_seq[1];        /* 14-15 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value;    /* 12-13 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value;    /* 14-15 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, sizeof(save_buffer));
+#ifdef M64P_RSP_HLE_NEON
+save_exp:
+#endif
+    buf_write_s16(save_buffer +  0, wet);
+    buf_write_s16(save_buffer +  4, dry);
+    buf_write_s32(save_buffer +  8, (int32_t)ramps[0].target);
+    buf_write_s32(save_buffer + 12, (int32_t)ramps[1].target);
+    buf_write_s32(save_buffer + 16, exp_rates[0]);
+    buf_write_s32(save_buffer + 20, exp_rates[1]);
+    buf_write_s32(save_buffer + 24, (int32_t)exp_seq[0]);
+    buf_write_s32(save_buffer + 28, (int32_t)exp_seq[1]);
+    buf_write_s32(save_buffer + 32, (int32_t)ramps[0].value);
+    buf_write_s32(save_buffer + 36, (int32_t)ramps[1].value);
+    memcpy(hle->dram + address, save_buffer, sizeof(save_buffer));
 }
 
 void alist_envmix_ge(
@@ -694,94 +792,139 @@ void alist_envmix_ge(
 {
     unsigned k;
     size_t n = (aux) ? 4 : 2;
-
-    const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
+    uint32_t samples = count >> 1;
+    uint32_t in_off = dmemi   & 0xffe;
+    uint32_t dl_off = dmem_dl & 0xffe;
+    uint32_t dr_off = dmem_dr & 0xffe;
+    uint32_t wl_off = dmem_wl & 0xffe;
+    uint32_t wr_off = dmem_wr & 0xffe;
+    bool fast_dmem;
 
     struct ramp_t ramps[2];
-    short save_buffer[40];
+    uint8_t save_buffer[80];
 
-    memcpy((uint8_t *)save_buffer, (hle->dram + address), 80);
+    address &= 0xffffff;
+    if (address > 0x800000 - sizeof(save_buffer))
+        return;
+
+    /* Represent linear ramps in Q16.19 so step = full Q16.16 rate (= rate/8 in Q16.16)
+     * with zero truncation drift (matches ge_aspMain/dkr_aspMain 8-lane stepping). */
+    memcpy(save_buffer, hle->dram + address, sizeof(save_buffer));
     if (init) {
-        ramps[0].value  = (vol[0] << 16);
-        ramps[1].value  = (vol[1] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].target = (target[1] << 16);
-        ramps[0].step   = rate[0] / 8;
-        ramps[1].step   = rate[1] / 8;
+        ramps[0].value  = (int64_t)vol[0] * (1LL << 19);
+        ramps[1].value  = (int64_t)vol[1] * (1LL << 19);
+        ramps[0].target = (int64_t)target[0] * (1LL << 19);
+        ramps[1].target = (int64_t)target[1] * (1LL << 19);
+        ramps[0].step   = rate[0];
+        ramps[1].step   = rate[1];
     } else {
-        wet             = *(int16_t *)(save_buffer +  0);   /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2);   /* 2-3 */
-        ramps[0].target = *(int32_t *)(save_buffer +  4);   /* 4-5 */
-        ramps[1].target = *(int32_t *)(save_buffer +  6);   /* 6-7 */
-        ramps[0].step   = *(int32_t *)(save_buffer +  8);   /* 8-9 (save_buffer is a 16bit pointer) */
-        ramps[1].step   = *(int32_t *)(save_buffer + 10);   /* 10-11 */
-        /*                *(int32_t *)(save_buffer + 12);*/ /* 12-13 */
-        /*                *(int32_t *)(save_buffer + 14);*/ /* 14-15 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16);   /* 12-13 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18);   /* 14-15 */
+        wet             = buf_read_s16(save_buffer +  0);
+        dry             = buf_read_s16(save_buffer +  4);
+        ramps[0].target = (int64_t)buf_read_s32(save_buffer +  8) * 8;
+        ramps[1].target = (int64_t)buf_read_s32(save_buffer + 12) * 8;
+        ramps[0].step   = buf_read_s32(save_buffer + 16);
+        ramps[1].step   = buf_read_s32(save_buffer + 20);
+        ramps[0].value  = (int64_t)buf_read_s32(save_buffer + 32) * 8 + (buf_read_s32(save_buffer + 24) & 7);
+        ramps[1].value  = (int64_t)buf_read_s32(save_buffer + 36) * 8 + (buf_read_s32(save_buffer + 28) & 7);
     }
 
-    count >>= 1;
+    fast_dmem = (in_off & 3) == 0 && (dl_off & 3) == 0 && (dr_off & 3) == 0 &&
+                in_off + samples * 2 <= 0x1000 &&
+                dl_off + samples * 2 <= 0x1000 &&
+                dr_off + samples * 2 <= 0x1000 &&
+                (!aux || ((wl_off & 3) == 0 && (wr_off & 3) == 0 &&
+                          wl_off + samples * 2 <= 0x1000 &&
+                          wr_off + samples * 2 <= 0x1000));
+
     k = 0;
+    if (fast_dmem) {
+        const int16_t* const in = (int16_t*)(hle->alist_buffer + in_off);
+        int16_t* const dl = (int16_t*)(hle->alist_buffer + dl_off);
+        int16_t* const dr = (int16_t*)(hle->alist_buffer + dr_off);
+        int16_t* const wl = (int16_t*)(hle->alist_buffer + wl_off);
+        int16_t* const wr = (int16_t*)(hle->alist_buffer + wr_off);
+
 #ifdef M64P_RSP_HLE_NEON
-    if (envmix_ptrs_safe8(in, dl, dr, wl, wr, aux)) {
-        while (k + 8 <= count && (ramps[0].step != 0 || ramps[1].step != 0)) {
-            envmix_block8_ramp_neon(in + k, dl + k, dr + k,
-                                    wl + k, wr + k, aux,
-                                    dry, wet, ramps, 0, 0);
-            k += 8;
-        }
+        if (envmix_ptrs_safe8(in, dl, dr, wl, wr, aux)) {
+            while (k + 8 <= samples && (ramps[0].step != 0 || ramps[1].step != 0)) {
+                envmix_block8_ramp_neon(in + k, dl + k, dr + k,
+                                        wl + k, wr + k, aux,
+                                        dry, wet, ramps, 19, 0, 0);
+                k += 8;
+            }
 
-        if (k + 8 <= count && ramps[0].step == 0 && ramps[1].step == 0) {
-            int16_t l_vol = ramp_step(&ramps[0]);
-            int16_t r_vol = ramp_step(&ramps[1]);
-            int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
-            int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
-            int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
-            int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
+            if (k + 8 <= samples && ramps[0].step == 0 && ramps[1].step == 0) {
+                int16_t l_vol = ramp_step(&ramps[0], 19);
+                int16_t r_vol = ramp_step(&ramps[1], 19);
+                int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
+                int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
+                int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
+                int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
 
-            for (; k + 8 <= count; k += 8) {
-                envmix_block8_const_neon(in + k, dl + k, dr + k,
-                                         wl + k, wr + k, aux,
-                                         g0, g1, g2, g3, 0, 0);
+                for (; k + 8 <= samples; k += 8) {
+                    envmix_block8_const_neon(in + k, dl + k, dr + k,
+                                             wl + k, wr + k, aux,
+                                             g0, g1, g2, g3, 0, 0);
+                }
             }
         }
-    }
 #endif
-    for (; k < count; ++k) {
-        int16_t  gains[4];
-        int16_t* buffers[4];
-        int16_t l_vol = ramp_step(&ramps[0]);
-        int16_t r_vol = ramp_step(&ramps[1]);
+        for (; k < samples; ++k) {
+            int16_t  gains[4];
+            int16_t* buffers[4];
+            int16_t l_vol = ramp_step(&ramps[0], 19);
+            int16_t r_vol = ramp_step(&ramps[1], 19);
 
-        buffers[0] = dl + (k^S);
-        buffers[1] = dr + (k^S);
-        buffers[2] = wl + (k^S);
-        buffers[3] = wr + (k^S);
+            buffers[0] = dl + (k^S);
+            buffers[1] = dr + (k^S);
+            buffers[2] = wl + (k^S);
+            buffers[3] = wr + (k^S);
 
-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+            gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+            gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+            gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+            gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
 
-        alist_envmix_mix(n, buffers, gains, in[k^S]);
+            alist_envmix_mix(n, buffers, gains, in[k^S]);
+        }
+    } else {
+        for (; k < samples; ++k) {
+            int16_t  gains[4];
+            int16_t* buffers[4];
+            int16_t l_vol = ramp_step(&ramps[0], 19);
+            int16_t r_vol = ramp_step(&ramps[1], 19);
+
+            buffers[0] = alist_s16(hle, (uint16_t)dl_off);
+            buffers[1] = alist_s16(hle, (uint16_t)dr_off);
+            buffers[2] = alist_s16(hle, (uint16_t)wl_off);
+            buffers[3] = alist_s16(hle, (uint16_t)wr_off);
+
+            gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+            gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+            gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+            gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+
+            alist_envmix_mix(n, buffers, gains, *alist_s16(hle, (uint16_t)in_off));
+
+            in_off = (in_off + 2) & 0xfff;
+            dl_off = (dl_off + 2) & 0xfff;
+            dr_off = (dr_off + 2) & 0xfff;
+            wl_off = (wl_off + 2) & 0xfff;
+            wr_off = (wr_off + 2) & 0xfff;
+        }
     }
 
-    *(int16_t *)(save_buffer +  0) = wet;               /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;               /* 2-3 */
-    *(int32_t *)(save_buffer +  4) = (int32_t)ramps[0].target;   /* 4-5 */
-    *(int32_t *)(save_buffer +  6) = (int32_t)ramps[1].target;   /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = (int32_t)ramps[0].step;     /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = (int32_t)ramps[1].step;     /* 10-11 */
-    /**(int32_t *)(save_buffer + 12);*/                 /* 12-13 */
-    /**(int32_t *)(save_buffer + 14);*/                 /* 14-15 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value;    /* 12-13 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value;    /* 14-15 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
+    buf_write_s16(save_buffer +  0, wet);
+    buf_write_s16(save_buffer +  4, dry);
+    buf_write_s32(save_buffer +  8, (int32_t)(ramps[0].target >> 3));
+    buf_write_s32(save_buffer + 12, (int32_t)(ramps[1].target >> 3));
+    buf_write_s32(save_buffer + 16, (int32_t)ramps[0].step);
+    buf_write_s32(save_buffer + 20, (int32_t)ramps[1].step);
+    buf_write_s32(save_buffer + 24, (int32_t)(ramps[0].value & 7));
+    buf_write_s32(save_buffer + 28, (int32_t)(ramps[1].value & 7));
+    buf_write_s32(save_buffer + 32, (int32_t)(ramps[0].value >> 3));
+    buf_write_s32(save_buffer + 36, (int32_t)(ramps[1].value >> 3));
+    memcpy(hle->dram + address, save_buffer, sizeof(save_buffer));
 }
 
 void alist_envmix_lin(
@@ -798,34 +941,40 @@ void alist_envmix_lin(
         uint32_t address)
 {
     size_t k;
+    uint32_t samples = count >> 1;
+    uint32_t in_off = dmemi   & 0xffe;
+    uint32_t dl_off = dmem_dl & 0xffe;
+    uint32_t dr_off = dmem_dr & 0xffe;
+    uint32_t wl_off = dmem_wl & 0xffe;
+    uint32_t wr_off = dmem_wr & 0xffe;
+    bool fast_dmem;
     struct ramp_t ramps[2];
-    int16_t save_buffer[40];
+    uint8_t save_buffer[80];
     int16_t mask_l, mask_r;
 
-    const int16_t * const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
+    address &= 0xffffff;
+    if (address > 0x800000 - sizeof(save_buffer))
+        return;
 
-    memcpy((uint8_t *)save_buffer, hle->dram + address, 80);
+    /* Q16.19 linear ramp: step = full Q16.16 rate (= rate/8 in Q16.16), zero drift */
+    memcpy(save_buffer, hle->dram + address, sizeof(save_buffer));
     if (init) {
-        ramps[0].step   = rate[0] / 8;
-        ramps[0].value  = (vol[0] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].step   = rate[1] / 8;
-        ramps[1].value  = (vol[1] << 16);
-        ramps[1].target = (target[1] << 16);
+        ramps[0].step   = rate[0];
+        ramps[0].value  = (int64_t)vol[0] * (1LL << 19);
+        ramps[0].target = (int64_t)target[0] * (1LL << 19);
+        ramps[1].step   = rate[1];
+        ramps[1].value  = (int64_t)vol[1] * (1LL << 19);
+        ramps[1].target = (int64_t)target[1] * (1LL << 19);
     }
     else {
-        wet             = *(int16_t *)(save_buffer +  0); /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2); /* 2-3 */
-        ramps[0].target = *(int16_t *)(save_buffer +  4) << 16; /* 4-5 */
-        ramps[1].target = *(int16_t *)(save_buffer +  6) << 16; /* 6-7 */
-        ramps[0].step   = *(int32_t *)(save_buffer +  8); /* 8-9 (save_buffer is a 16bit pointer) */
-        ramps[1].step   = *(int32_t *)(save_buffer + 10); /* 10-11 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16); /* 16-17 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18); /* 16-17 */
+        wet             = buf_read_s16(save_buffer +  0);
+        dry             = buf_read_s16(save_buffer +  4);
+        ramps[0].target = (int64_t)buf_read_s16(save_buffer +  8) * (1LL << 19);
+        ramps[1].target = (int64_t)buf_read_s16(save_buffer + 12) * (1LL << 19);
+        ramps[0].step   = buf_read_s32(save_buffer + 16);
+        ramps[1].step   = buf_read_s32(save_buffer + 20);
+        ramps[0].value  = (int64_t)buf_read_s32(save_buffer + 32) * 8 + (buf_read_s32(save_buffer + 24) & 7);
+        ramps[1].value  = (int64_t)buf_read_s32(save_buffer + 36) * 8 + (buf_read_s32(save_buffer + 28) & 7);
     }
 
     /* Dolby Pro Logic surround phase inversion (DK64/PD/CBFD n_aspMain):
@@ -833,60 +982,101 @@ void alist_envmix_lin(
     mask_l = surround ? (int16_t)(0 - (dry & 1)) : 0;
     mask_r = surround ? (int16_t)(0 - (wet & 1)) : 0;
 
-    count >>= 1;
-    k = 0;
-#ifdef M64P_RSP_HLE_NEON
-    if (envmix_ptrs_safe8(in, dl, dr, wl, wr, true)) {
-        while (k + 8 <= count && (ramps[0].step != 0 || ramps[1].step != 0)) {
-            envmix_block8_ramp_neon(in + k, dl + k, dr + k,
-                                    wl + k, wr + k, true,
-                                    dry, wet, ramps, mask_l, mask_r);
-            k += 8;
-        }
+    fast_dmem = (in_off & 3) == 0 && (dl_off & 3) == 0 && (dr_off & 3) == 0 &&
+                (wl_off & 3) == 0 && (wr_off & 3) == 0 &&
+                in_off + samples * 2 <= 0x1000 &&
+                dl_off + samples * 2 <= 0x1000 &&
+                dr_off + samples * 2 <= 0x1000 &&
+                wl_off + samples * 2 <= 0x1000 &&
+                wr_off + samples * 2 <= 0x1000;
 
-        if (k + 8 <= count && ramps[0].step == 0 && ramps[1].step == 0) {
-            int16_t l_vol = ramp_step(&ramps[0]);
-            int16_t r_vol = ramp_step(&ramps[1]);
+    k = 0;
+    if (fast_dmem) {
+        const int16_t * const in = (int16_t*)(hle->alist_buffer + in_off);
+        int16_t* const dl = (int16_t*)(hle->alist_buffer + dl_off);
+        int16_t* const dr = (int16_t*)(hle->alist_buffer + dr_off);
+        int16_t* const wl = (int16_t*)(hle->alist_buffer + wl_off);
+        int16_t* const wr = (int16_t*)(hle->alist_buffer + wr_off);
+
+#ifdef M64P_RSP_HLE_NEON
+        if (envmix_ptrs_safe8(in, dl, dr, wl, wr, true)) {
+            while (k + 8 <= samples && (ramps[0].step != 0 || ramps[1].step != 0)) {
+                envmix_block8_ramp_neon(in + k, dl + k, dr + k,
+                                        wl + k, wr + k, true,
+                                        dry, wet, ramps, 19, mask_l, mask_r);
+                k += 8;
+            }
+
+            if (k + 8 <= samples && ramps[0].step == 0 && ramps[1].step == 0) {
+                int16_t l_vol = ramp_step(&ramps[0], 19);
+                int16_t r_vol = ramp_step(&ramps[1], 19);
+                int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
+                int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
+                int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
+                int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
+
+                for (; k + 8 <= samples; k += 8) {
+                    envmix_block8_const_neon(in + k, dl + k, dr + k,
+                                             wl + k, wr + k, true,
+                                             g0, g1, g2, g3, mask_l, mask_r);
+                }
+            }
+        }
+#endif
+        for (; k < samples; ++k) {
+            int16_t l_vol = ramp_step(&ramps[0], 19);
+            int16_t r_vol = ramp_step(&ramps[1], 19);
+            int16_t s = in[k^S];
+            int16_t sl = (int16_t)(s ^ mask_l);
+            int16_t sr = (int16_t)(s ^ mask_r);
+
             int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
             int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
             int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
             int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
 
-            for (; k + 8 <= count; k += 8) {
-                envmix_block8_const_neon(in + k, dl + k, dr + k,
-                                         wl + k, wr + k, true,
-                                         g0, g1, g2, g3, mask_l, mask_r);
-            }
+            sample_mix(dl + (k^S), sl, g0);
+            sample_mix(dr + (k^S), sr, g1);
+            sample_mix(wl + (k^S), sl, g2);
+            sample_mix(wr + (k^S), sr, g3);
+        }
+    } else {
+        for (; k < samples; ++k) {
+            int16_t l_vol = ramp_step(&ramps[0], 19);
+            int16_t r_vol = ramp_step(&ramps[1], 19);
+            int16_t s = *alist_s16(hle, (uint16_t)in_off);
+            int16_t sl = (int16_t)(s ^ mask_l);
+            int16_t sr = (int16_t)(s ^ mask_r);
+
+            int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
+            int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
+            int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
+            int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
+
+            sample_mix(alist_s16(hle, (uint16_t)dl_off), sl, g0);
+            sample_mix(alist_s16(hle, (uint16_t)dr_off), sr, g1);
+            sample_mix(alist_s16(hle, (uint16_t)wl_off), sl, g2);
+            sample_mix(alist_s16(hle, (uint16_t)wr_off), sr, g3);
+
+            in_off = (in_off + 2) & 0xfff;
+            dl_off = (dl_off + 2) & 0xfff;
+            dr_off = (dr_off + 2) & 0xfff;
+            wl_off = (wl_off + 2) & 0xfff;
+            wr_off = (wr_off + 2) & 0xfff;
         }
     }
-#endif
-    for(; k < count; ++k) {
-        int16_t l_vol = ramp_step(&ramps[0]);
-        int16_t r_vol = ramp_step(&ramps[1]);
-        int16_t s = in[k^S];
-        int16_t sl = (int16_t)(s ^ mask_l);
-        int16_t sr = (int16_t)(s ^ mask_r);
 
-        int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
-        int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
-        int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
-        int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
-
-        sample_mix(dl + (k^S), sl, g0);
-        sample_mix(dr + (k^S), sr, g1);
-        sample_mix(wl + (k^S), sl, g2);
-        sample_mix(wr + (k^S), sr, g3);
-    }
-
-    *(int16_t *)(save_buffer +  0) = wet;            /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;            /* 2-3 */
-    *(int16_t *)(save_buffer +  4) = (int16_t)(ramps[0].target >> 16); /* 4-5 */
-    *(int16_t *)(save_buffer +  6) = (int16_t)(ramps[1].target >> 16); /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = (int32_t)ramps[0].step;  /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = (int32_t)ramps[1].step;  /* 10-11 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value; /* 16-17 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value; /* 18-19 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
+    buf_write_s16(save_buffer +  0, wet);
+    buf_write_s16(save_buffer +  4, dry);
+    buf_write_s16(save_buffer +  8, (int16_t)(ramps[0].target >> 19));
+    buf_write_s16(save_buffer + 12, (int16_t)(ramps[1].target >> 19));
+    buf_write_s32(save_buffer + 16, (int32_t)ramps[0].step);
+    buf_write_s32(save_buffer + 20, (int32_t)ramps[1].step);
+    buf_write_s32(save_buffer + 24, (int32_t)(ramps[0].value & 7));
+    buf_write_s32(save_buffer + 28, (int32_t)(ramps[1].value & 7));
+    buf_write_s32(save_buffer + 32, (int32_t)(ramps[0].value >> 3));
+    buf_write_s32(save_buffer + 36, (int32_t)(ramps[1].value >> 3));
+    memcpy(hle->dram + address, save_buffer, sizeof(save_buffer));
 }
 
 void alist_envmix_nead(
