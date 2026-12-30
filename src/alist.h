@@ -71,6 +71,7 @@ void alist_envmix_ge(
 void alist_envmix_lin(
         struct hle_t* hle,
         bool init,
+        bool surround,
         uint16_t dmem_dl, uint16_t dmem_dr,
         uint16_t dmem_wl, uint16_t dmem_wr,
         uint16_t dmemi, uint16_t count,

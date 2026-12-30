@@ -128,17 +128,20 @@ static inline void envmix_block8_const_neon(const int16_t* in,
                                             int16_t* wl, int16_t* wr,
                                             bool aux,
                                             int16_t g0, int16_t g1,
-                                            int16_t g2, int16_t g3)
+                                            int16_t g2, int16_t g3,
+                                            int16_t mask_l, int16_t mask_r)
 {
     int16x8_t vin = vld1q_s16(in);
+    int16x8_t vin_l = (mask_l != 0) ? veorq_s16(vin, vdupq_n_s16(mask_l)) : vin;
+    int16x8_t vin_r = (mask_r != 0) ? veorq_s16(vin, vdupq_n_s16(mask_r)) : vin;
 
     /* gains produced by clamp_s16((vol * dry/wet + 0x4000) >> 15) are always
      * in [-32767, 32767] (never -32768), so vqdmulhq_n_s16 is 100% bit-exact. */
-    vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), vqdmulhq_n_s16(vin, g0)));
-    vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), vqdmulhq_n_s16(vin, g1)));
+    vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), vqdmulhq_n_s16(vin_l, g0)));
+    vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), vqdmulhq_n_s16(vin_r, g1)));
     if (aux) {
-        vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), vqdmulhq_n_s16(vin, g2)));
-        vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), vqdmulhq_n_s16(vin, g3)));
+        vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), vqdmulhq_n_s16(vin_l, g2)));
+        vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), vqdmulhq_n_s16(vin_r, g3)));
     }
 }
 
@@ -147,12 +150,13 @@ static inline void envmix_block8_ramp_neon(const int16_t* in,
                                            int16_t* wl, int16_t* wr,
                                            bool aux,
                                            int16_t dry, int16_t wet,
-                                           struct ramp_t* ramps)
+                                           struct ramp_t* ramps,
+                                           int16_t mask_l, int16_t mask_r)
 {
     int16_t l_vols[8];
     int16_t r_vols[8];
     int x;
-    int16x8_t vl_vol, vr_vol, vin, g0, g1;
+    int16x8_t vl_vol, vr_vol, vin, vin_l, vin_r, g0, g1;
 
     for (x = 0; x < 8; ++x) {
         l_vols[x ^ S] = ramp_step(&ramps[0]);
@@ -162,16 +166,18 @@ static inline void envmix_block8_ramp_neon(const int16_t* in,
     vl_vol = vld1q_s16(l_vols);
     vr_vol = vld1q_s16(r_vols);
     vin = vld1q_s16(in);
+    vin_l = (mask_l != 0) ? veorq_s16(vin, vdupq_n_s16(mask_l)) : vin;
+    vin_r = (mask_r != 0) ? veorq_s16(vin, vdupq_n_s16(mask_r)) : vin;
 
     g0 = vqrdmulhq_n_s16(vl_vol, dry);
     g1 = vqrdmulhq_n_s16(vr_vol, dry);
-    vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), vqdmulhq_s16(vin, g0)));
-    vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), vqdmulhq_s16(vin, g1)));
+    vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), vqdmulhq_s16(vin_l, g0)));
+    vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), vqdmulhq_s16(vin_r, g1)));
     if (aux) {
         int16x8_t g2 = vqrdmulhq_n_s16(vl_vol, wet);
         int16x8_t g3 = vqrdmulhq_n_s16(vr_vol, wet);
-        vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), vqdmulhq_s16(vin, g2)));
-        vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), vqdmulhq_s16(vin, g3)));
+        vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), vqdmulhq_s16(vin_l, g2)));
+        vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), vqdmulhq_s16(vin_r, g3)));
     }
 }
 #endif
@@ -615,11 +621,11 @@ void alist_envmix_exp(
 
                 envmix_block8_const_neon(in + ptr, dl + ptr, dr + ptr,
                                          wl + ptr, wr + ptr, aux,
-                                         g0, g1, g2, g3);
+                                         g0, g1, g2, g3, 0, 0);
             } else {
                 envmix_block8_ramp_neon(in + ptr, dl + ptr, dr + ptr,
                                         wl + ptr, wr + ptr, aux,
-                                        dry, wet, ramps);
+                                        dry, wet, ramps, 0, 0);
             }
             ptr += 8;
         }
@@ -726,7 +732,7 @@ void alist_envmix_ge(
         while (k + 8 <= count && (ramps[0].step != 0 || ramps[1].step != 0)) {
             envmix_block8_ramp_neon(in + k, dl + k, dr + k,
                                     wl + k, wr + k, aux,
-                                    dry, wet, ramps);
+                                    dry, wet, ramps, 0, 0);
             k += 8;
         }
 
@@ -741,7 +747,7 @@ void alist_envmix_ge(
             for (; k + 8 <= count; k += 8) {
                 envmix_block8_const_neon(in + k, dl + k, dr + k,
                                          wl + k, wr + k, aux,
-                                         g0, g1, g2, g3);
+                                         g0, g1, g2, g3, 0, 0);
             }
         }
     }
@@ -781,6 +787,7 @@ void alist_envmix_ge(
 void alist_envmix_lin(
         struct hle_t* hle,
         bool init,
+        bool surround,
         uint16_t dmem_dl, uint16_t dmem_dr,
         uint16_t dmem_wl, uint16_t dmem_wr,
         uint16_t dmemi, uint16_t count,
@@ -793,6 +800,7 @@ void alist_envmix_lin(
     size_t k;
     struct ramp_t ramps[2];
     int16_t save_buffer[40];
+    int16_t mask_l, mask_r;
 
     const int16_t * const in = (int16_t*)(hle->alist_buffer + dmemi);
     int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
@@ -820,6 +828,11 @@ void alist_envmix_lin(
         ramps[1].value  = *(int32_t *)(save_buffer + 18); /* 16-17 */
     }
 
+    /* Dolby Pro Logic surround phase inversion (DK64/PD/CBFD n_aspMain):
+     * dry & 1 inverts Left (dry_L, wet_L); wet & 1 inverts Right (dry_R, wet_R). */
+    mask_l = surround ? (int16_t)(0 - (dry & 1)) : 0;
+    mask_r = surround ? (int16_t)(0 - (wet & 1)) : 0;
+
     count >>= 1;
     k = 0;
 #ifdef M64P_RSP_HLE_NEON
@@ -827,7 +840,7 @@ void alist_envmix_lin(
         while (k + 8 <= count && (ramps[0].step != 0 || ramps[1].step != 0)) {
             envmix_block8_ramp_neon(in + k, dl + k, dr + k,
                                     wl + k, wr + k, true,
-                                    dry, wet, ramps);
+                                    dry, wet, ramps, mask_l, mask_r);
             k += 8;
         }
 
@@ -842,28 +855,27 @@ void alist_envmix_lin(
             for (; k + 8 <= count; k += 8) {
                 envmix_block8_const_neon(in + k, dl + k, dr + k,
                                          wl + k, wr + k, true,
-                                         g0, g1, g2, g3);
+                                         g0, g1, g2, g3, mask_l, mask_r);
             }
         }
     }
 #endif
     for(; k < count; ++k) {
-        int16_t  gains[4];
-        int16_t* buffers[4];
         int16_t l_vol = ramp_step(&ramps[0]);
         int16_t r_vol = ramp_step(&ramps[1]);
+        int16_t s = in[k^S];
+        int16_t sl = (int16_t)(s ^ mask_l);
+        int16_t sr = (int16_t)(s ^ mask_r);
 
-        buffers[0] = dl + (k^S);
-        buffers[1] = dr + (k^S);
-        buffers[2] = wl + (k^S);
-        buffers[3] = wr + (k^S);
+        int16_t g0 = clamp_s16((l_vol * dry + 0x4000) >> 15);
+        int16_t g1 = clamp_s16((r_vol * dry + 0x4000) >> 15);
+        int16_t g2 = clamp_s16((l_vol * wet + 0x4000) >> 15);
+        int16_t g3 = clamp_s16((r_vol * wet + 0x4000) >> 15);
 
-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
-
-        alist_envmix_mix(4, buffers, gains, in[k^S]);
+        sample_mix(dl + (k^S), sl, g0);
+        sample_mix(dr + (k^S), sr, g1);
+        sample_mix(wl + (k^S), sl, g2);
+        sample_mix(wr + (k^S), sr, g3);
     }
 
     *(int16_t *)(save_buffer +  0) = wet;            /* 0-1 */
